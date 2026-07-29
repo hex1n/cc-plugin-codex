@@ -4,7 +4,7 @@
 
 `cc-plugin-codex` 让 Codex 通过 typed MCP 工具，把代码审查和项目任务委托给已登录的 Claude Code CLI。它是 `openai/codex-plugin-cc` 的反向配套插件：Codex 仍然负责编排，Claude Code 则作为本地子进程运行。
 
-本插件没有运行时 npm 依赖。它要求 Node.js 18 或更高版本、支持插件的 Codex，以及已经完成认证且可以正常运行的 `claude` 命令。
+本插件随包携带自包含 MCP SDK bundle；安装后，运行入口不会从 `node_modules` 解析 MCP SDK 或 Zod。它要求 Node.js 20 或更高版本、支持插件的 Codex，以及已经完成认证且可以正常运行的 `claude` 命令。
 
 插件提供九个技能：环境诊断、代码审查、方案审查、对抗性审查、任务委托、会话移交、任务状态、结果读取和任务取消。
 
@@ -50,6 +50,32 @@ codex plugin add cc-plugin-codex@personal --json
 重新安装会刷新版本化本机缓存；完成后仍需重启 Codex，使 Skills 和 hooks 重新加载。
 
 安装后重启 Codex，使技能和 hooks 重新加载。运行 `/claude-setup` 可检查 Node.js、Claude Code、认证访问、插件存储和可选 review gate 配置。setup 只做诊断，不会替你安装软件或登录 Claude Code。
+
+stdio server 使用官方 MCP SDK 2.0 协议内核。支持新版的 host 会通过 `server/discover` 协商 MCP `2026-07-28`；旧 host 继续使用 SDK 的 `2025-11-25`/`2025-06-18` 兼容路径。Codex 的实验性新版 client 路径还需要启用：
+
+```toml
+[features]
+mcp_2026_07_28 = true
+```
+
+server 会为每条连接固定一个协议代际，运行时不需要执行 npm install。
+
+实验开关是必要条件，但不能证明某个 Codex 构建已经实际启用 2026 client 路径。
+截至 2026-07-29，Codex CLI `0.146.0-alpha.14` 和桌面内嵌的
+`0.146.0-alpha.3.1` 在安装态测试中仍使用旧 `initialize` 握手。严格宿主门禁通过前，
+应继续保留兼容路径：
+
+```sh
+npm run verify:mcp-hosts
+```
+
+该验收会检查当前用户的实验开关配置，并分别测试 `codex` CLI；在 macOS 上还会测试
+`/Applications/ChatGPT.app` 内嵌的 Codex host。其他安装位置可通过
+`CC_PLUGIN_DESKTOP_CODEX_EXECUTABLE` 显式指定。
+
+从本地 marketplace 路径安装时，Codex 会快照该目录。如果开发 checkout 当时包含
+`node_modules`，快照也可能携带一份未被使用的副本；这不改变运行时依赖模型。
+Git/registry 发布物应排除开发依赖。
 
 开发源码或 MCP 故障恢复时，只使用受限 admin 入口：
 
@@ -202,13 +228,14 @@ CI 的行为覆盖当前验证 macOS 和 Linux。真实 Claude 调用仍依赖�
 
 ## 验证
 
-运行自包含发布检查：
+先安装锁定的开发依赖，再运行发布检查：
 
 ```sh
+npm ci
 npm run check
 ```
 
-它会检查 JavaScript 语法、元数据一致性、九个技能入口和完整 Node 测试套件。`node scripts/check.mjs --syntax-only` 只检查元数据和语法。
+它会检查 JavaScript 语法、元数据一致性、九个技能入口、已提交 MCP bundle 的可复现性、每个被打包 npm 依赖的完整许可证文本和完整 Node 测试套件。生成的运行时许可清单位于 `mcp/dist/THIRD_PARTY_LICENSES.txt`。修改 `mcp/source/server.mjs` 后运行 `npm run build:mcp`。`node scripts/check.mjs --syntax-only` 会检查元数据、bundle 和语法，但不运行行为测试。
 
 ## 故障排查
 
@@ -218,6 +245,9 @@ npm run check
 - **任务似乎卡住：** 运行 `/claude-status <id> --wait --timeout-ms ...`。SessionStart 校正也会标记死亡、失效或超时任务。
 - **review 没有包含 diff：** 大型变更会提供改动文件清单，而不是直接注入过大 diff；Claude 可以使用只读工具检查文件。
 - **更新后 skill 没有变化：** 重新安装插件并重启 Codex；marketplace cache 使用 manifest 版本作为 key。
+- **2026 host 门禁失败：** server 已支持 2026，但已安装的 Codex host 仍选择旧 MCP
+  client。保留 `mcp_2026_07_28 = true`，在新 Codex 构建可用后升级并重跑
+  `npm run verify:mcp-hosts`；门禁通过前不要移除 server 的旧协议兼容。
 
 ## 卸载
 

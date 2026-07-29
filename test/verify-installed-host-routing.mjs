@@ -9,15 +9,18 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const requireMcp2026 = process.argv.includes("--require-mcp-2026") || process.env.CC_PLUGIN_REQUIRE_MCP_2026 === "1";
 const root = await mkdtemp(join(tmpdir(), "cc-plugin-host-verifier-"));
-const codexHome = join(root, "codex-home"), workspace = join(root, "workspace"), state = join(root, "state"), writes = join(root, "writes"), config = join(root, "config"), fake = join(root, "claude-fake.mjs");
+const codexHome = join(root, "codex-home"), workspace = join(root, "workspace"), state = join(root, "state"), writes = join(root, "writes"), config = join(root, "config"), fake = join(root, "claude-fake.mjs"), protocolProxy = join(root, "mcp-proxy.mjs"), protocolCapture = join(root, "mcp-protocol.ndjson");
+const codexExecutable = process.env.CC_PLUGIN_CODEX_EXECUTABLE || "codex";
 await mkdir(codexHome); await mkdir(workspace);
+await writeFile(join(codexHome, "config.toml"), "[features]\nmcp_2026_07_28 = true\n");
 
-const marketplaces = JSON.parse((await command("codex", ["plugin", "marketplace", "list", "--json"], sourceRoot)).stdout);
+const marketplaces = JSON.parse((await command(codexExecutable, ["plugin", "marketplace", "list", "--json"], sourceRoot)).stdout);
 const personal = marketplaces.marketplaces.find(value => value.name === "personal");
 assert(personal?.root, "personal marketplace is required for installed-host verification");
-await command("codex", ["plugin", "marketplace", "add", personal.root, "--json"], sourceRoot, { ...process.env, CODEX_HOME: codexHome });
-const installed = JSON.parse((await command("codex", ["plugin", "add", "cc-plugin-codex@personal", "--json"], sourceRoot, { ...process.env, CODEX_HOME: codexHome })).stdout);
+await command(codexExecutable, ["plugin", "marketplace", "add", personal.root, "--json"], sourceRoot, { ...process.env, CODEX_HOME: codexHome });
+const installed = JSON.parse((await command(codexExecutable, ["plugin", "add", "cc-plugin-codex@personal", "--json"], sourceRoot, { ...process.env, CODEX_HOME: codexHome })).stdout);
 const pluginRoot = installed.installedPath;
 await assertTreeEqual("mcp", pluginRoot); await assertTreeEqual("skills", pluginRoot);
 for (const path of ["package.json", ".codex-plugin/plugin.json", ".mcp.json", "scripts/claude-admin.mjs"]) assert.equal(await readFile(join(sourceRoot, path), "utf8"), await readFile(join(pluginRoot, path), "utf8"), `${path} differs in temporary install`);
@@ -43,12 +46,25 @@ if (prompt.includes("<plan_snapshot>")) output.structured_output = { verdict: "a
 else if (process.argv.includes("--json-schema")) output.structured_output = { verdict: "approve", summary: "ready", findings: [], next_steps: [], coverage: { files_examined: ["base.txt"], files_skipped: [], areas: ["routing"] }, uncertainty: "low", budget_exhausted: false, recommended_followup: { profile: "none", focus: [], reason: "" } };
 console.log(JSON.stringify(output));
 `); await chmod(fake, 0o755);
+await writeFile(protocolProxy, `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+const child = spawn(process.execPath, [process.env.MCP_PROTOCOL_TARGET], { cwd: process.env.MCP_PROTOCOL_TARGET_CWD, env: process.env, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+process.stdin.on("data", chunk => { appendFileSync(process.env.MCP_PROTOCOL_CAPTURE, chunk); child.stdin.write(chunk); });
+process.stdin.on("end", () => child.stdin.end());
+child.stdout.pipe(process.stdout);
+child.stderr.pipe(process.stderr);
+child.once("error", error => { throw error; });
+child.once("close", code => { process.exitCode = code ?? 1; });
+`);
 
 const manifestPath = join(pluginRoot, "config", "sandbox-compatibility.json"), manifest = JSON.parse(await readFile(manifestPath, "utf8"));
 manifest.entries = [{ ...manifest.entries[0], claudeVersion: "9.9.9", executableSha256: createHash("sha256").update(await readFile(fake)).digest("hex"), verifiedAt: "fixture-only" }];
 await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 const mcpConfigPath = join(pluginRoot, ".mcp.json"), mcpConfig = JSON.parse(await readFile(mcpConfigPath, "utf8"));
-mcpConfig.mcpServers["cc-plugin-codex"].env = { CLAUDE_CODE_EXECUTABLE: fake, CLAUDE_COMPANION_STATE_ROOT: state, CLAUDE_COMPANION_WRITE_ROOT: writes, CLAUDE_COMPANION_CONFIG_ROOT: config };
+mcpConfig.mcpServers["cc-plugin-codex"].command = process.execPath;
+mcpConfig.mcpServers["cc-plugin-codex"].args = [protocolProxy];
+mcpConfig.mcpServers["cc-plugin-codex"].env = { ...mcpConfig.mcpServers["cc-plugin-codex"].env, MCP_PROTOCOL_TARGET: join(pluginRoot, "mcp", "server.mjs"), MCP_PROTOCOL_TARGET_CWD: pluginRoot, MCP_PROTOCOL_CAPTURE: protocolCapture, CLAUDE_CODE_EXECUTABLE: fake, CLAUDE_COMPANION_STATE_ROOT: state, CLAUDE_COMPANION_WRITE_ROOT: writes, CLAUDE_COMPANION_CONFIG_ROOT: config };
 await writeFile(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`);
 
 const env = { ...process.env, CODEX_HOME: codexHome }, evidence = [];
@@ -60,14 +76,23 @@ await withSession(async call => {
   const discarded = await call("claude_write_task_start", { workspace_root: workspace, task: "create then discard" }); evidence.push("write-discard-start"); assert.equal((await waitFor(call, discarded.id, "completed")).artifact_status, "awaiting_apply"); evidence.push("write-discard-status"); assert.equal((await call("claude_write_task_discard", { workspace_root: workspace, job_id: discarded.id })).artifact_status, "discarded"); evidence.push("write-discard");
   const applied = await call("claude_write_task_start", { workspace_root: workspace, task: "create then apply" }); evidence.push("write-apply-start"); await waitFor(call, applied.id, "completed"); evidence.push("write-apply-status"); assert.equal((await call("claude_write_task_apply", { workspace_root: workspace, job_id: applied.id })).artifact_status, "applied"); evidence.push("write-apply"); assert.equal(await readFile(join(workspace, "agent-output.txt"), "utf8"), "host-routed write\n");
 });
+const protocolRequests = (await readFile(protocolCapture, "utf8")).trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+const modernDiscovery = protocolRequests.some(message => message.method === "server/discover");
+const legacyInitializeRequests = protocolRequests.filter(message => message.method === "initialize").length;
+if (requireMcp2026) {
+  assert(modernDiscovery, "Codex host did not use MCP 2026 server discovery");
+  assert.equal(legacyInitializeRequests, 0, "Codex host fell back to the legacy MCP initialize handshake");
+}
+if (modernDiscovery) for (const request of protocolRequests.filter(message => message.id != null)) assert.equal(request.params?._meta?.["io.modelcontextprotocol/protocolVersion"], "2026-07-28", `${request.method} omitted MCP 2026 request metadata`);
+else assert(legacyInitializeRequests > 0, "Codex host used neither MCP 2026 discovery nor the legacy initialize handshake");
 assert(evidence.length >= 10);
-process.stdout.write(`${JSON.stringify({ criterion: "installed-host-routing-complete", fresh_sessions: 5, operations: evidence.length, tools: 12, skills: 9, legacy_cli_surface: false, automatic_fallbacks: 0, evidence })}\n`);
+process.stdout.write(`${JSON.stringify({ criterion: "installed-host-routing-complete", protocol_version: modernDiscovery ? "2026-07-28" : "2025-06-18", discovery: modernDiscovery ? "server/discover" : "initialize", legacy_initialize_requests: legacyInitializeRequests, fresh_sessions: 5, operations: evidence.length, tools: 13, skills: 9, legacy_cli_surface: false, automatic_fallbacks: 0, evidence })}\n`);
 
 async function withSession(operation, verifyInventory = false) {
   const client = startAppServer();
   try {
     await client.request("initialize", { clientInfo: { name: "cc-plugin-host-verifier", version: "1" }, capabilities: { experimentalApi: true } });
-    if (verifyInventory) { const inventory = await client.request("mcpServerStatus/list", { detail: "full" }), server = inventory.data.find(value => value.name === "cc-plugin-codex"); assert.equal(Object.keys(server.tools).length, 12); const skills = await client.request("skills/list", { cwds: [workspace], forceReload: true }); assert.equal(skills.data[0].skills.filter(value => value.name.startsWith("cc-plugin-codex:")).length, 9); }
+    if (verifyInventory) { const inventory = await client.request("mcpServerStatus/list", { detail: "full" }), server = inventory.data.find(value => value.name === "cc-plugin-codex"); assert.equal(Object.keys(server.tools).length, 13); const skills = await client.request("skills/list", { cwds: [workspace], forceReload: true }); assert.equal(skills.data[0].skills.filter(value => value.name.startsWith("cc-plugin-codex:")).length, 9); }
     const started = await client.request("thread/start", { cwd: workspace, ephemeral: true, approvalPolicy: "never", sandbox: "read-only" });
     await operation(async (tool, arguments_) => { const result = await client.request("mcpServer/tool/call", { server: "cc-plugin-codex", threadId: started.thread.id, tool, arguments: arguments_ }); if (result.isError) throw new Error(`${tool}: ${JSON.stringify(result)}`); return result.structuredContent; });
   } finally { client.close(); }
@@ -76,7 +101,7 @@ async function withSession(operation, verifyInventory = false) {
 async function waitFor(call, id, target) { const deadline = Date.now() + 12_000; let job; while (Date.now() < deadline) { job = await call("claude_job_status", { workspace_root: workspace, job_id: id }); if (job.status === target || (target === "completed" && !["starting", "running", "queued"].includes(job.status))) return job; await new Promise(resolveWait => setTimeout(resolveWait, 40)); } throw new Error(`Timed out waiting for ${id} -> ${target}; last=${job?.status}`); }
 
 function startAppServer() {
-  const child = spawn("codex", ["app-server", "--stdio"], { cwd: workspace, env, shell: false, stdio: ["pipe", "pipe", "pipe"] }); let buffer = "", stderr = "", nextId = 1; const pending = new Map();
+  const child = spawn(codexExecutable, ["app-server", "--stdio"], { cwd: workspace, env, shell: false, stdio: ["pipe", "pipe", "pipe"] }); let buffer = "", stderr = "", nextId = 1; const pending = new Map();
   child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8"); child.stderr.on("data", chunk => { stderr += chunk; }); child.stdout.on("data", chunk => { buffer += chunk; for (;;) { const newline = buffer.indexOf("\n"); if (newline < 0) break; const line = buffer.slice(0, newline).trim(); buffer = buffer.slice(newline + 1); if (!line) continue; const message = JSON.parse(line); if (message.id != null && pending.has(message.id)) { pending.get(message.id)(message); pending.delete(message.id); } } });
   return { request(method, params) { const id = nextId++; child.stdin.write(`${JSON.stringify({ id, method, params })}\n`); return new Promise((resolveRequest, reject) => { const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${method}: ${stderr}`)), 15_000); pending.set(id, message => { clearTimeout(timer); message.error ? reject(new Error(`${method}: ${JSON.stringify(message.error)}`)) : resolveRequest(message.result); }); }); }, close() { child.stdin.end(); child.kill(); } };
 }

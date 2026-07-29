@@ -296,7 +296,8 @@ test("readonly task resumes one checkpoint explicitly and completes the linked c
 
   const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true });
   const duplicate = await callMcpRaw(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true });
-  assert.equal(duplicate.error.data.error_kind, "task_checkpoint_not_resumable");
+  assert.equal(duplicate.result.isError, true);
+  assert.equal(duplicate.result.structuredContent.error_kind, "task_checkpoint_not_resumable");
   const completed = await terminalStatus(fx, resumed.id);
   assert.equal(completed.status, "completed");
   assert.equal(completed.phase, "done");
@@ -329,7 +330,8 @@ test("isolated write checkpoint cannot apply and resumes in the same sandbox", {
   await assert.rejects(() => stat(join(fx.workspace, "agent-output.txt")), error => error.code === "ENOENT");
 
   const applyBlocked = await callMcpRaw(fx.env, "claude_write_task_apply", { workspace_root: fx.workspace, job_id: started.id }, fx.serverPath);
-  assert.equal(applyBlocked.error.data.error_kind, "artifact_unavailable");
+  assert.equal(applyBlocked.result.isError, true);
+  assert.equal(applyBlocked.result.structuredContent.error_kind, "artifact_unavailable");
 
   const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true }, fx.serverPath);
   const completed = await terminalStatus(fx, resumed.id);
@@ -355,7 +357,8 @@ test("isolated write resume fails closed after source drift and can be discarded
   await writeFile(join(fx.workspace, "app.mjs"), "export const value = 2;\n");
 
   const blocked = await callMcpRaw(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true }, fx.serverPath);
-  assert.equal(blocked.error.data.error_kind, "write_resume_invalid");
+  assert.equal(blocked.result.isError, true);
+  assert.equal(blocked.result.structuredContent.error_kind, "write_resume_invalid");
   assert.equal((await readFile(fx.invocations, "utf8")).trim().split("\n").length, 1);
   const discarded = await callMcp(fx.env, "claude_write_task_discard", { workspace_root: fx.workspace, job_id: started.id }, fx.serverPath);
   assert.equal(discarded.artifact_status, "discarded");

@@ -16,20 +16,27 @@ export async function controlReviewGate(action) {
 }
 
 export async function probeMcp({ serverPath = process.env.CLAUDE_COMPANION_MCP_SERVER || pluginPath("mcp", "server.mjs"), timeoutMs = 5_000 } = {}) {
+  const protocolVersion = "2026-07-28", meta = {
+    "io.modelcontextprotocol/protocolVersion": protocolVersion,
+    "io.modelcontextprotocol/clientInfo": { name: "claude-companion-admin", version: "1" },
+    "io.modelcontextprotocol/clientCapabilities": {}
+  };
   const messages = [
-    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "claude-companion-admin", version: "1" } } },
-    { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
-    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }
+    { jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: meta } },
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: { _meta: meta } }
   ];
   const responses = await runMcpProbe(serverPath, messages, timeoutMs);
-  const initialized = responses.find(value => value.id === 1), listed = responses.find(value => value.id === 2);
-  if (initialized?.error) throw new Error(`MCP initialize failed: ${initialized.error.message}`);
-  if (!initialized?.result?.serverInfo?.name) throw new Error("MCP initialize did not return serverInfo");
+  const discovered = responses.find(value => value.id === 1), listed = responses.find(value => value.id === 2);
+  if (discovered?.error) throw new Error(`MCP server/discover failed: ${discovered.error.message}`);
+  if (!discovered?.result?.supportedVersions?.includes(protocolVersion)) throw new Error(`MCP server/discover does not support ${protocolVersion}`);
+  const serverInfo = discovered.result._meta?.["io.modelcontextprotocol/serverInfo"];
+  if (!serverInfo?.name) throw new Error("MCP server/discover did not return serverInfo metadata");
   if (listed?.error) throw new Error(`MCP tools/list failed: ${listed.error.message}`);
   if (!Array.isArray(listed?.result?.tools)) throw new Error("MCP tools/list did not return tools");
+  if (listed.result.resultType !== "complete" || !Number.isFinite(listed.result.ttlMs) || !["public", "private"].includes(listed.result.cacheScope)) throw new Error("MCP tools/list did not return MCP 2026 result and cache metadata");
   const tools = listed.result.tools.map(tool => tool.name);
   if (new Set(tools).size !== tools.length || tools.some(name => typeof name !== "string" || !name)) throw new Error("MCP tools/list returned invalid tool names");
-  return { ok: true, server_name: initialized.result.serverInfo.name, server_version: initialized.result.serverInfo.version ?? null, tool_count: tools.length, tools };
+  return { ok: true, protocol_version: protocolVersion, server_name: serverInfo.name, server_version: serverInfo.version ?? null, tool_count: tools.length, tools };
 }
 
 export async function listAdminJobs(request) { return listClaudeJobs(request); }

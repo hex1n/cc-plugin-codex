@@ -6,6 +6,7 @@ const server = resolve("mcp/server.mjs");
 export async function callMcp(env, name, arguments_, serverPath = server) {
   const response = await callMcpRaw(env, name, arguments_, serverPath);
   if (response.error) throw Object.assign(new Error(response.error.message), { response });
+  if (response.result?.isError) throw Object.assign(new Error(response.result.content?.[0]?.text ?? `${name} failed`), { response });
   return response.result.structuredContent;
 }
 

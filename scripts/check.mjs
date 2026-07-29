@@ -36,6 +36,8 @@ async function validateMetadata() {
 }
 
 await validateMetadata();
+const bundleCode = await run(["scripts/build-mcp.mjs", "--check"]);
+if (bundleCode !== 0) process.exit(bundleCode);
 const files = (await Promise.all(["scripts", "hooks", "mcp", "test"].map(collectMjs))).flat().sort();
 for (const file of files) {
   const code = await run(["--check", file]);

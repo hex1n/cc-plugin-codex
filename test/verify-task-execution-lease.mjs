@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 
 const root = resolve(new URL("..", import.meta.url).pathname);
 const invariants = [
-  [readFileSync(resolve(root, "mcp/server.mjs"), "utf8").includes('tool("claude_task_resume"'), "typed resume tool is missing"],
+  [readFileSync(resolve(root, "mcp/source/server.mjs"), "utf8").includes('name: "claude_task_resume"'), "typed resume tool is missing"],
   [readFileSync(resolve(root, "scripts/lib/config.mjs"), "utf8").includes("executionLeaseEnabled: false"), "Task Execution Lease is not default-off"],
   [readFileSync(resolve(root, "skills/claude-task/SKILL.md"), "utf8").includes("Never auto-apply, auto-resume, retry"), "task Skill no longer forbids automatic continuation"],
   [readFileSync(resolve(root, "scripts/lib/patch-artifact.mjs"), "utf8").includes('job.status !== "completed" || job.artifactStatus !== "awaiting_apply"'), "write apply is not completion-gated"],

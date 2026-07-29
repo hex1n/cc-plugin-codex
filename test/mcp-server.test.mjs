@@ -38,9 +38,19 @@ test("typed MCP lists tools and runs a read-only task through the shared service
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "claude_task_readonly", arguments: { workspace_root: fx.workspace, task: "inspect the project", model: "fable", effort: "high" } } }
   ]);
   assert.equal(responses.find(value => value.id === 1).result.serverInfo.name, "cc-plugin-codex");
-  const names = responses.find(value => value.id === 2).result.tools.map(tool => tool.name);
+  const listedTools = responses.find(value => value.id === 2).result.tools;
+  const names = listedTools.map(tool => tool.name);
   const expected = ["claude_review_changes", "claude_adversarial_review", "claude_review_plan", "claude_task_readonly", "claude_task_resume", "claude_write_task_start", "claude_write_task_apply", "claude_write_task_discard", "claude_job_status", "claude_job_result", "claude_job_cancel", "claude_jobs_list", "claude_doctor"];
   assert.deepEqual(names, expected);
+  const reviewSchema = listedTools.find(tool => tool.name === "claude_review_changes").outputSchema;
+  const reviewResult = reviewSchema.anyOf.find(schema => schema.properties?.result);
+  const reviewJob = reviewSchema.anyOf.find(schema => schema.properties?.id);
+  assert(reviewResult.required.includes("result")); assert.equal(reviewResult.additionalProperties, false);
+  assert(reviewJob.required.includes("status")); assert.equal(reviewJob.additionalProperties, false);
+  const jobsSchema = listedTools.find(tool => tool.name === "claude_jobs_list").outputSchema.anyOf.find(schema => schema.properties?.jobs);
+  assert.deepEqual(jobsSchema.required, ["jobs", "has_more", "next_cursor"]); assert.equal(jobsSchema.additionalProperties, false);
+  const doctorSchema = listedTools.find(tool => tool.name === "claude_doctor").outputSchema.anyOf.find(schema => schema.properties?.claude);
+  assert(doctorSchema.required.includes("state")); assert.equal(doctorSchema.additionalProperties, false);
   const called = responses.find(value => value.id === 3).result;
   assert.equal(called.structuredContent.result, "mcp-ok");
   assert.equal(called.structuredContent.requested_model, "fable");
@@ -53,6 +63,58 @@ test("typed MCP lists tools and runs a read-only task through the shared service
   assert(!invocation.args.includes("--"));
 });
 
+test("MCP 2026 discovery, listing, and calls use stateless request metadata", async () => {
+  const fx = await fixture(), meta = modernMeta();
+  const responses = await mcp(fx.env, [
+    { jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: meta } },
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: { _meta: meta } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "claude_doctor", arguments: { workspace_root: fx.workspace }, _meta: meta } }
+  ]);
+  const discovered = responses.find(value => value.id === 1).result;
+  assert.equal(discovered.resultType, "complete");
+  assert.deepEqual(discovered.supportedVersions, ["2026-07-28"]);
+  assert.deepEqual(discovered.capabilities, { tools: { listChanged: true } });
+  assert.equal(discovered.cacheScope, "public");
+  assert(discovered.ttlMs > 0);
+  assert.equal(discovered._meta["io.modelcontextprotocol/serverInfo"].name, "cc-plugin-codex");
+
+  const listed = responses.find(value => value.id === 2).result;
+  assert.equal(listed.resultType, "complete");
+  assert.equal(listed.tools.length, 13);
+  assert.equal(listed.tools[0].title, "Review Changes");
+  assert.equal(listed.tools[0].annotations.readOnlyHint, true);
+  assert(listed.tools[0].outputSchema);
+  assert.equal(listed.cacheScope, "public");
+  assert(listed.ttlMs > 0);
+  assert.equal(listed._meta["io.modelcontextprotocol/serverInfo"].name, "cc-plugin-codex");
+
+  const called = responses.find(value => value.id === 3).result;
+  assert.equal(called.resultType, "complete");
+  assert.equal(called.structuredContent.claude.installed, true);
+  assert.deepEqual(JSON.parse(called.content[1].text), called.structuredContent);
+  assert.equal(called._meta["io.modelcontextprotocol/serverInfo"].name, "cc-plugin-codex");
+});
+
+test("MCP 2026 rejects unsupported per-request protocol versions", async () => {
+  const fx = await fixture(), responses = await mcp(fx.env, [
+    { jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: modernMeta("2099-01-01") } }
+  ]);
+  assert.equal(responses[0].error.code, -32022);
+  assert.equal(responses[0].error.data.requested, "2099-01-01");
+  assert.deepEqual(responses[0].error.data.supported, ["2026-07-28"]);
+});
+
+test("legacy MCP negotiation selects supported compatibility versions", async () => {
+  const fx = await fixture(), latest = await mcp(fx.env, [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } } }
+  ]);
+  assert.equal(latest[0].result.protocolVersion, "2025-11-25");
+  const older = await mcp(fx.env, [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } }
+  ]);
+  assert.equal(older[0].result.protocolVersion, "2025-06-18");
+});
+
 test("typed read-only tasks preserve explicit resume semantics", async () => {
   const resumed = await fixture(), response = await mcp(resumed.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_task_readonly", arguments: { workspace_root: resumed.workspace, task: "continue investigation", resume_session_id: "session-123" } } }]);
   assert.equal(response[0].error, undefined, JSON.stringify(response[0].error));
@@ -60,8 +122,8 @@ test("typed read-only tasks preserve explicit resume semantics", async () => {
   assert.equal(invocation.args[invocation.args.indexOf("--resume") + 1], "session-123");
 
   const invalid = await fixture(), rejected = await mcp(invalid.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_task_readonly", arguments: { workspace_root: invalid.workspace, task: "ambiguous", resume_session_id: "session-123", continue_session: true } } }]);
-  assert.equal(rejected[0].error.code, -32602);
-  assert.match(rejected[0].error.message, /resume.*continue|continue.*resume/i);
+  assert.equal(rejected[0].result.isError, true);
+  assert.match(rejected[0].result.content[0].text, /resume.*continue|continue.*resume/i);
   await assert.rejects(() => readFile(invalid.capture, "utf8"), error => error.code === "ENOENT");
 });
 
@@ -98,9 +160,12 @@ test("typed adversarial review is a dedicated read-only MCP capability", async (
 });
 
 test("background plan review persists subject metadata without plan content", async () => {
-  const fx = await fixture(), started = await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_review_plan", arguments: { workspace_root: fx.workspace, target_file: "docs/plan.md", background: true } } }]), id = started[0].result.structuredContent.id;
+  const fx = await fixture(), started = await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_review_plan", arguments: { workspace_root: fx.workspace, target_file: "docs/plan.md", background: true } } }]);
+  assert.equal(started[0].result.isError, undefined, JSON.stringify(started[0]));
+  assert(started[0].result.structuredContent, JSON.stringify(started[0]));
+  const id = started[0].result.structuredContent.id;
   let status; const deadline = Date.now() + 8_000;
-  while (Date.now() < deadline) { status = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_job_status", arguments: { workspace_root: fx.workspace, job_id: id } } }]))[0].result.structuredContent; if (status.status === "completed") break; await new Promise(resolveWait => setTimeout(resolveWait, 40)); }
+  while (Date.now() < deadline) { const response = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_job_status", arguments: { workspace_root: fx.workspace, job_id: id } } }]))[0]; assert(response.result.structuredContent, JSON.stringify(response)); status = response.result.structuredContent; if (status.status === "completed") break; await new Promise(resolveWait => setTimeout(resolveWait, 40)); }
   assert.equal(status.review_kind, "plan"); assert.equal(status.subject_label, "docs/plan.md");
   const result = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_job_result", arguments: { workspace_root: fx.workspace, job_id: id } } }]))[0].result.structuredContent;
   assert.equal(result.review_kind, "plan"); assert.equal(result.subject_label, "docs/plan.md");
@@ -113,8 +178,9 @@ test("background failures preserve plan subject and usage metadata through MCP",
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, `${id}.json`), `${JSON.stringify({ recordVersion: 3, id, cwd, profile: "review", reviewProfile: "quick", purpose: "user", operation: "review", reviewKind: "plan", subjectKind: "file", subjectLabel: "docs/plan.md", subjectFingerprint: "a".repeat(64), transport: "mcp", capability: "read-only", status: "failed", phase: "failed", error: "budget exhausted", errorKind: "max_budget", requestedModel: "sonnet", effectiveModels: ["claude-sonnet-test"], usage: { input_tokens: 12, output_tokens: 3 }, modelUsage: { "claude-sonnet-test": { inputTokens: 12, outputTokens: 3 } }, totalCostUsd: 0.02, numTurns: 2, durationMs: 50, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString() })}\n`);
   const response = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_job_result", arguments: { workspace_root: fx.workspace, job_id: id } } }]))[0];
-  assert.equal(response.error.code, -32603);
-  assert.equal(response.error.data.review_kind, "plan"); assert.equal(response.error.data.subject_label, "docs/plan.md"); assert.equal(response.error.data.requested_model, "sonnet"); assert.deepEqual(response.error.data.effective_models, ["claude-sonnet-test"]); assert.equal(response.error.data.total_cost_usd, 0.02); assert.equal(response.error.data.usage.output_tokens, 3);
+  assert.equal(response.result.isError, true);
+  const failure = response.result.structuredContent;
+  assert.equal(failure.review_kind, "plan"); assert.equal(failure.subject_label, "docs/plan.md"); assert.equal(failure.requested_model, "sonnet"); assert.deepEqual(failure.effective_models, ["claude-sonnet-test"]); assert.equal(failure.total_cost_usd, 0.02); assert.equal(failure.usage.output_tokens, 3);
 });
 
 test("MCP write rejects an unverified executable before workspace creation", async () => {
@@ -122,16 +188,16 @@ test("MCP write rejects an unverified executable before workspace creation", asy
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "claude_write_task_start", arguments: { workspace_root: fx.workspace, task: "create agent-output.txt" } } }
   ]);
-  const failure = responses.find(value => value.id === 2).error;
-  assert.equal(failure.code, -32603); assert.equal(failure.data.error_kind, "write_capability_unavailable"); assert.match(failure.message, /identity/i);
+  const failure = responses.find(value => value.id === 2).result;
+  assert.equal(failure.isError, true); assert.equal(failure.structuredContent.error_kind, "write_capability_unavailable"); assert.match(failure.content[0].text, /identity/i);
   await assert.rejects(() => stat(join(fx.workspace, "agent-output.txt")), error => error.code === "ENOENT");
   await assert.rejects(() => stat(fx.env.CLAUDE_COMPANION_WRITE_ROOT), error => error.code === "ENOENT");
 });
 
 test("verified temporary plugin copy completes public MCP write discard and apply", { skip: process.platform !== "darwin" }, async () => {
   const fx = await fixture({ verifiedWrite: true });
-  async function start(task) { return (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_write_task_start", arguments: { workspace_root: fx.workspace, task } } }], fx.serverPath))[0].result.structuredContent; }
-  async function wait(id) { let job; const deadline = Date.now() + 10_000; while (Date.now() < deadline) { job = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_job_status", arguments: { workspace_root: fx.workspace, job_id: id } } }], fx.serverPath))[0].result.structuredContent; if (job.status === "completed") return job; await new Promise(resolveWait => setTimeout(resolveWait, 40)); } throw new Error(`Timed out waiting for ${id}: ${job?.status}`); }
+  async function start(task) { const response = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_write_task_start", arguments: { workspace_root: fx.workspace, task } } }], fx.serverPath))[0]; assert.equal(response.result.isError, undefined, JSON.stringify(response)); assert(response.result.structuredContent, JSON.stringify(response)); return response.result.structuredContent; }
+  async function wait(id) { let job; const deadline = Date.now() + 10_000; while (Date.now() < deadline) { const response = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_job_status", arguments: { workspace_root: fx.workspace, job_id: id } } }], fx.serverPath))[0]; assert(response.result.structuredContent, JSON.stringify(response)); job = response.result.structuredContent; if (job.status === "completed") return job; await new Promise(resolveWait => setTimeout(resolveWait, 40)); } throw new Error(`Timed out waiting for ${id}: ${job?.status}`); }
   const discardedStart = await start("create then discard"), discarded = await wait(discardedStart.id);
   assert.equal(discarded.artifact_status, "awaiting_apply"); assert.equal(discarded.sandbox_verified, true);
   const discardResult = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_write_task_discard", arguments: { workspace_root: fx.workspace, job_id: discarded.id } } }], fx.serverPath))[0].result.structuredContent;
@@ -146,16 +212,16 @@ test("MCP rejects unknown fields before invoking Claude", async () => {
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "claude_task_readonly", arguments: { workspace_root: fx.workspace, task: "inspect", write: true } } }
   ]);
-  const error = responses.find(value => value.id === 2).error;
-  assert.equal(error.code, -32602);
-  assert.match(error.message, /unknown|write/i);
+  const error = responses.find(value => value.id === 2).result;
+  assert.equal(error.isError, true);
+  assert.match(error.content[0].text, /unrecognized|unknown|write/i);
   await assert.rejects(() => readFile(fx.capture, "utf8"), value => value.code === "ENOENT");
 });
 
 test("MCP rejects oversized adversarial focus before invoking Claude", async () => {
   const fx = await fixture(), responses = await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_adversarial_review", arguments: { workspace_root: fx.workspace, focus: "x".repeat(2001) } } }]);
-  assert.equal(responses[0].error.code, -32602);
-  assert.match(responses[0].error.message, /focus.*maximum|focus.*2000/i);
+  assert.equal(responses[0].result.isError, true);
+  assert.match(responses[0].result.content[0].text, /focus.*too big|focus.*2000/i);
   await assert.rejects(() => readFile(fx.capture, "utf8"), error => error.code === "ENOENT");
 });
 
@@ -166,7 +232,7 @@ test("plugin manifest exposes the local MCP server", async () => {
 });
 
 test("admin and MCP adapters keep transport-neutral service boundaries", async () => {
-  const service = await readFile(resolve("scripts/lib/service.mjs"), "utf8"), admin = await readFile(resolve("scripts/claude-admin.mjs"), "utf8"), server = await readFile(serverPath, "utf8"), pkg = JSON.parse(await readFile(resolve("package.json"), "utf8"));
+  const service = await readFile(resolve("scripts/lib/service.mjs"), "utf8"), admin = await readFile(resolve("scripts/claude-admin.mjs"), "utf8"), server = await readFile(resolve("mcp/source/server.mjs"), "utf8"), pkg = JSON.parse(await readFile(resolve("package.json"), "utf8"));
   assert.doesNotMatch(service, /process\.argv|readline|\.\/render\.mjs|mcp\/server/);
   assert.match(admin, /from "#app\/admin-service"/);
   assert.equal(pkg.imports["#app/*"], "./scripts/lib/*.mjs");
@@ -181,6 +247,14 @@ function mcp(env, messages, executable = serverPath) {
     const child = spawn(process.execPath, [executable], { cwd: dirname(dirname(executable)), env, shell: false, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = ""; child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8"); child.stdout.on("data", chunk => { stdout += chunk; }); child.stderr.on("data", chunk => { stderr += chunk; }); child.once("error", reject); child.once("close", code => code === 0 ? resolveMcp(stdout.trim().split(/\r?\n/).filter(Boolean).map(JSON.parse)) : reject(new Error(`MCP exited ${code}: ${stderr}`))); child.stdin.end(`${messages.map(JSON.stringify).join("\n")}\n`);
   });
+}
+
+function modernMeta(version = "2026-07-28") {
+  return {
+    "io.modelcontextprotocol/protocolVersion": version,
+    "io.modelcontextprotocol/clientInfo": { name: "cc-plugin-codex-test", version: "1" },
+    "io.modelcontextprotocol/clientCapabilities": {}
+  };
 }
 
 function command(executable, args, cwd) {

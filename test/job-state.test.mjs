@@ -51,7 +51,7 @@ test("a nonzero detached Claude exit is failed, not completed", async () => {
   assert.equal(job.exit_code, 7);
   assert.match(job.error, /deliberate failure/);
   const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: id });
-  assert.equal(result.error.code, -32603); assert.match(result.error.message, /deliberate failure/);
+  assert.equal(result.result.isError, true); assert.match(result.result.content[0].text, /deliberate failure/);
 });
 
 test("a max-turns result preserves the actionable Claude error", async () => {
@@ -76,8 +76,8 @@ test("a detached budget error preserves usage and cost", async () => {
   assert.equal(job.usage.output_tokens, 5);
   assert.equal(job.cost_budget_exhausted, true);
   assert.equal(job.turn_limit_reached, false);
-  const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: id }), error = result.error.data;
-  assert.equal(result.error.code, -32603); assert.equal(error.error_kind, "max_budget"); assert.equal(error.session_id, "budget-session"); assert.equal(error.requested_model, "sonnet"); assert.equal(error.total_cost_usd, 0.25); assert.equal(error.usage.output_tokens, 5);
+  const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: id }), error = result.result.structuredContent;
+  assert.equal(result.result.isError, true); assert.equal(error.error_kind, "max_budget"); assert.equal(error.session_id, "budget-session"); assert.equal(error.requested_model, "sonnet"); assert.equal(error.total_cost_usd, 0.25); assert.equal(error.usage.output_tokens, 5);
 });
 
 test("a failed resumed job exposes its parent and cumulative chain cost in result", async () => {
@@ -86,8 +86,8 @@ test("a failed resumed job exposes its parent and cumulative chain cost in resul
   const id = await launch(fx, "max-budget", { resume_session_id: "persisted-session" }), job = await terminalStatus(fx, id);
   assert.equal(job.parent_job_id, parentId);
   assert.equal(job.cumulative_chain_cost_usd, 0.35);
-  const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: id }), error = result.error.data;
-  assert.equal(result.error.code, -32603);
+  const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: id }), error = result.result.structuredContent;
+  assert.equal(result.result.isError, true);
   assert.equal(error.parent_job_id, parentId);
   assert.equal(error.cumulative_chain_cost_usd, 0.35);
 });

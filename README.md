@@ -7,9 +7,10 @@ Claude Code CLI through typed MCP tools. It is the reverse-direction companion t
 `openai/codex-plugin-cc`: Codex remains the orchestrator, while Claude Code is
 invoked as a local subprocess.
 
-The plugin has no runtime npm dependencies. It requires Node.js 18 or later,
-Codex with plugin support, and a working `claude` command whose authentication
-is already configured.
+The plugin ships a self-contained MCP SDK bundle. Its runtime entry does not
+resolve the MCP SDK or Zod from `node_modules` after installation. It requires
+Node.js 20 or later, Codex with plugin support, and a working `claude` command
+whose authentication is already configured.
 
 It exposes nine skills: setup, code review, plan review, adversarial review,
 task, transfer, status, result, and cancel.
@@ -67,6 +68,39 @@ Restart Codex after installation so skills and hooks are reloaded. Run
 `/claude-setup` to verify Node.js, Claude Code discovery, authentication access,
 plugin storage, and the optional review-gate configuration. Setup is diagnostic
 only; it never installs software or logs in on your behalf.
+
+The stdio server uses the official MCP SDK 2.0 protocol engine. Capable hosts
+negotiate MCP `2026-07-28` with `server/discover`; older hosts remain on the
+SDK's `2025-11-25`/`2025-06-18` compatibility path. The experimental Codex
+client path also requires this host configuration:
+
+```toml
+[features]
+mcp_2026_07_28 = true
+```
+
+The server pins one protocol era per connection and does not require a runtime
+npm install.
+
+The feature flag is necessary but does not prove that a particular Codex build
+has activated its 2026 client path. On 2026-07-29, both Codex CLI
+`0.146.0-alpha.14` and the desktop-bundled `0.146.0-alpha.3.1` still used the
+legacy `initialize` handshake in an installed-plugin test. Keep compatibility
+enabled until the strict host gate passes:
+
+```sh
+npm run verify:mcp-hosts
+```
+
+The verifier checks the active user feature configuration and then exercises
+both the `codex` CLI and, on macOS, the Codex host embedded in
+`/Applications/ChatGPT.app`. Set `CC_PLUGIN_DESKTOP_CODEX_EXECUTABLE` for a
+desktop host installed elsewhere.
+
+When installing from a local marketplace path, Codex snapshots that directory.
+If the development checkout currently contains `node_modules`, the snapshot can
+contain an unused copy too; this does not change the runtime dependency model.
+Git/registry distributions should exclude development dependencies.
 
 For source development or MCP-down recovery, use the restricted admin entry:
 
@@ -338,15 +372,20 @@ therefore a separate authenticated E2E check.
 
 ## Verification
 
-Run the self-contained release check:
+Install the pinned development dependencies, then run the release check:
 
 ```sh
+npm ci
 npm run check
 ```
 
 It checks JavaScript syntax, metadata alignment, the nine-skill surface, and
-the complete Node test suite. `node scripts/check.mjs --syntax-only` performs
-only metadata and syntax checks.
+the complete Node test suite, including reproducibility of the committed MCP
+bundle and the full license text of every bundled npm dependency. Generated
+runtime notices are stored in `mcp/dist/THIRD_PARTY_LICENSES.txt`. Use
+`npm run build:mcp` after changing `mcp/source/server.mjs`.
+`node scripts/check.mjs --syntax-only` performs metadata, bundle, and syntax
+checks without running behavioral tests.
 
 ## Troubleshooting
 
@@ -370,6 +409,11 @@ only metadata and syntax checks.
   inspect files with read-only tools.
 - **Skills do not reflect an update:** reinstall the plugin and restart Codex;
   marketplace caches are keyed by the manifest version.
+- **The 2026 host gate fails:** the server is already 2026-capable, but the
+  installed Codex host is still selecting its legacy MCP client. Keep
+  `mcp_2026_07_28 = true`, upgrade Codex when a newer build is available, and
+  rerun `npm run verify:mcp-hosts`; do not remove legacy server support
+  before it passes.
 
 ## Uninstalling
 

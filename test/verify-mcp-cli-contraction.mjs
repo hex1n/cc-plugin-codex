@@ -20,7 +20,7 @@ if (existsSync("scripts/claude-companion.mjs")) fail("legacy normal companion CL
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 if (JSON.stringify(pkg.bin) !== JSON.stringify({ "claude-companion-admin": "scripts/claude-admin.mjs" })) fail("package bin is not admin-only");
 
-const server = readFileSync("mcp/server.mjs", "utf8");
+const server = readFileSync("mcp/source/server.mjs", "utf8");
 for (const name of ["claude_adversarial_review", "claude_jobs_list", "claude_doctor"]) if (!server.includes(name)) fail(`missing MCP tool: ${name}`);
 
 const skillNames = ["claude-adversarial-review", "claude-cancel", "claude-plan-review", "claude-result", "claude-review", "claude-setup", "claude-status", "claude-task", "claude-transfer"];

@@ -42,7 +42,7 @@ test("a running detached MCP job can be cancelled by explicit id", async () => {
   assert.equal(cancelled.status, "cancelled"); assert.equal(cancelled.phase, "cancelled");
   const status = await callMcp(fx.env, "claude_job_status", { workspace_root: fx.cwd, job_id: launched.id }); assert.equal(status.status, "cancelled");
   const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: launched.id });
-  assert.equal(result.error.code, -32603); assert.match(result.error.message, /cancelled/);
+  assert.equal(result.result.isError, true); assert.match(result.result.content[0].text, /cancelled/);
 });
 
 test("explicit MCP resume links background jobs and cumulative chain cost", async () => {
