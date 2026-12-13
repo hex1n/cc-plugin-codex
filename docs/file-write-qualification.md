@@ -8,6 +8,8 @@
    Candidate arguments are test-only, never a runtime override.
 2. With separate approval for inference, repeat with `--files-live-once`.
    Record the binary identity, policy, tool contract, isolation and discard results.
+   For each active build, add a separate `## macOS <version>` section below
+   with the same SHA-256 labels. Keep same-version rebuilds separate.
 3. Only after verification, add a separate entry in `config/sandbox-compatibility.json`
    binding platform, version, SHA-256 and backend to `writeMode: "files-v1"`,
    the matching `fileContractHash`, `fileToolsVerified: true`, `enforcementVerified: false`

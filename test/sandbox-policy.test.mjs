@@ -40,9 +40,22 @@ test("every shipped file-only record requires an exact identity and never implie
   const manifest = JSON.parse(await readFile("config/sandbox-compatibility.json", "utf8"));
   const entries = manifest.entries.filter(entry => entry.writeMode === FILE_MODE);
   assert(entries.length > 0);
+  const evidence = await readFile("docs/file-write-qualification.md", "utf8");
+  const qualified = evidence.split(/^## /m).filter(section => section.startsWith("macOS ")).map(section => ({
+    platform: "darwin",
+    claudeVersion: section.match(/^macOS (\d+\.\d+\.\d+)$/m)?.[1],
+    executableSha256: section.match(/^- Claude CLI SHA-256: `([a-f0-9]{64})`$/m)?.[1]
+  }));
+  assert(qualified.length > 0);
+  for (const identity of qualified) {
+    const result = evaluateSandboxCompatibility({ manifest, prerequisites: { available: true }, ...identity });
+    assert.equal(result.writeMode, FILE_MODE, result.reason);
+  }
   for (const entry of entries) {
     const { platform, claudeVersion, executableSha256, backend } = entry;
     const identity = { platform, claudeVersion, executableSha256 };
+    assert(qualified.some(record => record.platform === platform && record.claudeVersion === claudeVersion &&
+      record.executableSha256 === executableSha256), "Missing independent qualification evidence");
     const evaluate = patch => evaluateSandboxCompatibility({ manifest, prerequisites: { available: true }, ...identity, ...patch });
     assert.equal(evaluate({}).writeMode, FILE_MODE);
     for (const patch of [{ platform: "unknown" }, { claudeVersion: "0.0.0" }, { executableSha256: "0".repeat(64) }]) {

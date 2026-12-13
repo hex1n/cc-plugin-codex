@@ -13,7 +13,7 @@ import { assertDescendantInspection, terminateDescendantTree } from "./lib/proce
 import { checkpointFromBreaker, checkpointFromIncomplete, projectTaskExecutionState } from "./lib/task-execution-lease.mjs";
 import { cleanupTaskExecutionRuntime, readTaskExecutionState } from "./lib/task-execution-runtime.mjs";
 
-export async function verifyWorkerWrite(job, request) {
+async function verifyWorkerWrite(job, request) {
   if (!job.write || !request.write || !job.sandboxRequired || !request.finalizeWrite ||
       request.executionCwd !== job.isolatedRoot || request.settingsPath !== job.settingsPath ||
       request.settingSources !== "" || !request.claudeExecutable) throw new Error("Invalid write request");

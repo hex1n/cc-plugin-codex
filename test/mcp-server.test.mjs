@@ -266,15 +266,23 @@ test("verified temporary plugin copy completes public MCP write discard and appl
 
 test("a newly registered file-only build cannot run as a legacy write worker", { skip: process.platform !== "darwin" }, async () => {
   const fx = await fixture({ verifiedWrite: true, filesOnly: true });
-  const { verifyWorkerWrite } = await import(join(dirname(fx.serverPath), "../scripts/job-worker-runtime.mjs"));
+  const { runWorker } = await import(join(dirname(fx.serverPath), "../scripts/job-worker-runtime.mjs"));
   const executable = await realpath(fx.env.CLAUDE_CODE_EXECUTABLE);
-  const job = { write: true, capability: "isolated-write", sandboxRequired: true, claudeVersion: "7.8.10",
+  let job = { status: "running", pid: process.pid, cwd: fx.workspace,
+    write: true, capability: "isolated-write", sandboxRequired: true, claudeVersion: "7.8.10",
     claudeExecutableSha256: createHash("sha256").update(await readFile(executable)).digest("hex"),
     workspaceBackend: "standalone-clone-v1", isolatedRoot: fx.workspace, settingsPath: join(fx.workspace, "settings.json") };
   const request = { write: true, finalizeWrite: true, executionCwd: job.isolatedRoot, settingsPath: job.settingsPath,
     settingSources: "", claudeExecutable: executable };
-  await assert.rejects(verifyWorkerWrite(job, request), /identity or capability mismatch/);
-  await assert.rejects(stat(fx.capture), { code: "ENOENT" });
+  await runWorker(fx.workspace, "mismatched-capability", {
+    readJob: async () => job,
+    takeJobRequest: async () => ({ ...request, profile: "task", prompt: "synthetic task" }),
+    transitionJob: async (_cwd, _id, _statuses, update) => { job = update(job); return job; }
+  });
+  assert.equal(job.status, "failed");
+  assert.match(job.error, /identity or capability mismatch/);
+  assert.equal(job.claudePid, undefined);
+  await assert.rejects(stat(join(fx.workspace, "agent-output.txt")), { code: "ENOENT" });
 });
 
 test("file-only jobs reject an expanded CLI inventory before freezing a patch", { skip: process.platform !== "darwin" }, async () => {
