@@ -333,7 +333,7 @@ export async function getJobResult({ workspaceRoot, jobId }) {
   if (job.status === "timed_out") throw new Error(`Job ${job.id} exceeded its ${job.timeoutMs}ms wall-clock timeout`);
   if (job.status !== "completed") throw jobFailure(job);
   const parsed = await readClaudeJobResult(job), result = { ...parsed, evidenceLease: job.evidenceLease, evidenceLeaseExhausted: job.evidenceLeaseExhausted, costBudgetExhausted: job.costBudgetExhausted, turnLimitReached: job.turnLimitReached }, options = { json: true, "task-profile": job.taskProfile, "review-profile": job.reviewProfile, model: job.requestedModel ?? job.model, effort: job.effort, "parent-job-id": job.parentJobId, "cumulative-chain-cost-usd": job.cumulativeChainCostUsd, "max-turns": job.maxTurns, "finalize-at-turn": job.finalizeAtTurn, "max-budget-usd": job.maxBudgetUsd, "timeout-ms": job.timeoutMs };
-  return { kind: "result", result, job, options, metadata: jobMetadata(job) };
+  return { kind: "result", result, job, options: { ...options, capability: job.capability }, metadata: jobMetadata(job) };
 }
 
 export async function cancelJob({ workspaceRoot, jobId }) {

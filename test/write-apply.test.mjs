@@ -25,6 +25,12 @@ test("write artifacts apply explicitly, block overlap, confirm context drift, an
     catch (error) { await saveJob({ ...job, status: "failed", phase: "failed", error: error.message }); await discardWriteArtifact({ workspaceRoot: job.cwd, jobId: job.id }); throw error; }
   }
 
+  const readonly = await createJob({ cwd: source, profile: "task", write: false });
+  await saveJob({ ...readonly, status: "checkpointed", phase: "checkpointed", resumeEligible: true });
+  const checkpointBefore = await readJob(source, readonly.id);
+  await assert.rejects(discardWriteArtifact({ workspaceRoot: source, jobId: readonly.id }), { errorKind: "artifact_unavailable" });
+  assert.deepEqual(await readJob(source, readonly.id), checkpointBefore);
+
   const runningWorkspace = await createIsolatedWriteWorkspace({ sourceRoot: source, workspaceRoot: workspaces, workspaceId: "running" });
   const running = await createJob({ cwd: runningWorkspace.sourceRoot, profile: "task", write: true, metadata: { sourceRoot: runningWorkspace.sourceRoot, isolatedRoot: runningWorkspace.isolatedRoot, artifactRoot: runningWorkspace.artifactRoot, baselineCommit: runningWorkspace.baselineCommit, baselineRecords: runningWorkspace.baselineRecords, artifactStatus: "running" } });
   await saveJob({ ...running, status: "running", phase: "executing" });

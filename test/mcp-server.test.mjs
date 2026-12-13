@@ -237,6 +237,9 @@ test("file-only jobs reject an expanded CLI inventory before freezing a patch", 
       assert.equal(job.patch_hash, null);
     } else {
       assert.equal(job.artifact_status, "awaiting_apply");
+      assert.equal(job.resume_hint, null);
+      const result = await call("claude_job_result", { job_id: id });
+      assert.equal(result.resume_hint, null);
       const { args } = JSON.parse(await readFile(fx.capture, "utf8"));
       assert.equal(args[args.indexOf("--tools") + 1], "Read,Write");
       assert(!args.includes("--allowedTools"));

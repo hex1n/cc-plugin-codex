@@ -164,6 +164,7 @@ export async function discardWriteArtifact({ workspaceRoot, jobId }) {
     const job = await readJob(workspaceRoot, jobId);
     if (["applying", "partial_apply"].includes(job.artifactStatus) || job.recoveryRequired) throw operationError("Write artifact is retained for recovery and cannot be discarded", "manual_recovery_required");
     const transition = await transitionJob(workspaceRoot, job.id, ["completed", "checkpointed", "failed", "cancelled", "timed_out"], current => {
+      if (current.write !== true) throw operationError("Only write jobs have discardable artifacts", "artifact_unavailable");
       if (["applied", "discarded"].includes(current.artifactStatus)) return current;
       return { ...current, resumeEligible: false, artifactStatus: "discarded", phase: "discarded", discardedAt: new Date().toISOString(), cleanupPending: true };
     });
