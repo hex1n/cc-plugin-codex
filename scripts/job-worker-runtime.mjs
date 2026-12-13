@@ -2,7 +2,7 @@ import { appendFileSync, chmodSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { FILE_MODE, FILE_CAPABILITY, createFileValidator } from "./lib/file-write.mjs";
-import { writeSandboxPreflight, verifyWriteSandboxSettings } from "./lib/sandbox-policy.mjs";
+import { SANDBOX_MODE, writeSandboxPreflight, verifyWriteSandboxSettings } from "./lib/sandbox-policy.mjs";
 import { STATE_ROOT } from "./lib/state.mjs";
 import { buildClaudeInvocation, parseClaudeJson } from "./lib/claude.mjs";
 import { appendStreamEvent, createReviewInitValidator, createStreamJsonParser, createTaskExecutionInitValidator, errorForStreamResult, progressForStreamEvent } from "./lib/claude-stream.mjs";
@@ -13,7 +13,21 @@ import { assertDescendantInspection, terminateDescendantTree } from "./lib/proce
 import { checkpointFromBreaker, checkpointFromIncomplete, projectTaskExecutionState } from "./lib/task-execution-lease.mjs";
 import { cleanupTaskExecutionRuntime, readTaskExecutionState } from "./lib/task-execution-runtime.mjs";
 
-export async function runWorker(cwd, id, { readJob, takeJobRequest, transitionJob }) {
+async function verifyWorkerWrite(job, request) {
+  if (!job.write || !request.write || !job.sandboxRequired || !request.finalizeWrite ||
+      request.executionCwd !== job.isolatedRoot || request.settingsPath !== job.settingsPath ||
+      request.settingSources !== "" || !request.claudeExecutable) throw new Error("Invalid write request");
+  const active = await writeSandboxPreflight({ claudeExecutable: request.claudeExecutable });
+  const expectedMode = job.capability === FILE_CAPABILITY ? FILE_MODE :
+    job.capability === "isolated-write" ? SANDBOX_MODE : null;
+  if (!expectedMode || active.writeMode !== expectedMode || active.claudeVersion !== job.claudeVersion ||
+      active.executableSha256 !== job.claudeExecutableSha256 || active.backend !== job.workspaceBackend ||
+      active.claudeExecutable !== request.claudeExecutable) throw new Error("Write worker identity or capability mismatch");
+  await verifyWriteSandboxSettings({ ...job, stateRoot: STATE_ROOT,
+    expectedPolicyHash: job.sandboxPolicyHash, expectedPolicyVersion: job.sandboxPolicyVersion });
+}
+
+export async function runWorker(cwd, id, { readJob, takeJobRequest, transitionJob, verifyWrite = verifyWorkerWrite }) {
 const job = await waitForReady(cwd, id, readJob);
 try {
   const artifacts = jobArtifacts(cwd, id);
@@ -24,19 +38,7 @@ try {
   let finalEvidenceState = null;
   let finalTaskState = null;
   const filesOnly = job.capability === FILE_CAPABILITY;
-  if (job.write && job.claudeVersion === "2.1.346" && !filesOnly) {
-    throw new Error("Refusing to run a file-only binary without its tool contract");
-  }
-  if (filesOnly) {
-    const active = await writeSandboxPreflight({ claudeExecutable: request.claudeExecutable });
-    if (active.writeMode !== FILE_MODE || active.executableSha256 !== job.claudeExecutableSha256 ||
-        active.claudeExecutable !== request.claudeExecutable || !job.write || !job.sandboxRequired ||
-        !request.finalizeWrite || request.executionCwd !== job.isolatedRoot || request.settingsPath !== job.settingsPath) {
-      throw new Error("File-only worker identity mismatch");
-    }
-    await verifyWriteSandboxSettings({ ...job, stateRoot: STATE_ROOT,
-      expectedPolicyHash: job.sandboxPolicyHash, expectedPolicyVersion: job.sandboxPolicyVersion });
-  }
+  if (job.write || request.write || request.finalizeWrite || filesOnly || job.sandboxRequired) await verifyWrite(job, request);
   const initValidator = filesOnly ? createFileValidator() : request.reviewEvidence ? createReviewInitValidator() : request.taskExecution ? createTaskExecutionInitValidator() : null;
   if (initValidator) assertDescendantInspection();
   const invocation = buildClaudeInvocation(request.profile, request.prompt, { ...request, writeMode: filesOnly ? FILE_MODE : undefined });

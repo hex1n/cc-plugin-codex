@@ -41,7 +41,8 @@ async function fixture({ verifiedWrite = false, behavior = "normal" } = {}) {
     const manifestPath = join(pluginRoot, "config", "sandbox-compatibility.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     const executableSha256 = createHash("sha256").update(await readFile(fake)).digest("hex");
-    manifest.entries = manifest.entries.filter(entry => entry.claudeVersion === "2.1.208").map(entry => ({ ...entry, executableSha256 }));
+    manifest.entries = [{ claudeVersion: "2.1.208", platform: process.platform, executableSha256,
+      backend: "standalone-clone-v1", writeMode: "sandbox-v1", enforcementVerified: true }];
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     serverPath = join(pluginRoot, "mcp", "server.mjs");
   }

@@ -29166,7 +29166,7 @@ import { applyWriteResult, cancelJob, discardWriteResult, getJobResult, getJobSt
 import { renderError, renderJob, renderResult } from "#app/render";
 import { listClaudeJobs } from "#app/job-query-service";
 import { inspectDoctor } from "#app/doctor-service";
-var SERVER_VERSION = "0.1.0+codex.20261213072608";
+var SERVER_VERSION = "0.1.0+codex.20261213115416";
 var SERVER_INFO = { name: "cc-plugin-codex", version: SERVER_VERSION };
 var SERVER_INSTRUCTIONS = "Use read-only tools unless the user explicitly authorizes isolated writes.";
 var STATIC_CATALOG_TTL_MS = 36e5;

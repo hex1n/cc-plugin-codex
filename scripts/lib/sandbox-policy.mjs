@@ -6,6 +6,7 @@ import { pluginPath } from "./paths.mjs";
 import { runCommand } from "./process.mjs";
 
 export const SANDBOX_POLICY_VERSION = 1;
+export const SANDBOX_MODE = "sandbox-v1";
 export const SANDBOX_COMPATIBILITY_PATH = pluginPath("config", "sandbox-compatibility.json");
 
 const POLICY_TEMPLATE = Object.freeze({
@@ -52,26 +53,36 @@ export function sandboxPolicyHash() {
   return createHash("sha256").update(canonicalJson({ policyVersion: SANDBOX_POLICY_VERSION, settings: POLICY_TEMPLATE })).digest("hex");
 }
 
+function binaryRecords(manifest, platform, executableSha256) {
+  if (!Array.isArray(manifest.entries) || !/^[a-f0-9]{64}$/.test(executableSha256)) return [];
+  return manifest.entries.filter(entry => entry?.platform === platform && entry.executableSha256 === executableSha256);
+}
+
 export function evaluateSandboxCompatibility({ manifest, claudeVersion, executableSha256, platform, prerequisites }) {
   if (!prerequisites?.available) return { available: false, backend: null, reason: prerequisites?.reason ?? "Sandbox prerequisites are unavailable" };
   if (manifest?.schemaVersion !== 1 || manifest?.policyVersion !== SANDBOX_POLICY_VERSION) return { available: false, backend: null, reason: "Sandbox compatibility schema or policy version is not verified" };
   if (manifest.policyHash !== sandboxPolicyHash()) return { available: false, backend: null, reason: "Sandbox policy hash is not verified" };
-  const entries = manifest.entries?.filter(candidate => candidate.claudeVersion === claudeVersion && candidate.platform === platform);
-  if (entries?.length > 1) return { available: false, backend: null, reason: "Ambiguous write capability records" };
-  const entry = entries?.[0];
-  if (!entry) return { available: false, backend: null, reason: `Claude version ${claudeVersion} on platform ${platform} is not in the sandbox compatibility manifest` };
-  if (!executableSha256 || entry.executableSha256 !== executableSha256) return { available: false, backend: null, reason: "Claude executable identity is not verified" };
+  const matches = binaryRecords(manifest, platform, executableSha256);
+  if (matches.length > 1) return { available: false, backend: null, reason: "Ambiguous write capability records" };
+  const [entry] = matches;
+  if (!entry) return { available: false, backend: null, reason: "Claude executable identity is not verified on this platform" };
+  if (entry.claudeVersion !== claudeVersion || !/^\d+\.\d+\.\d+$/.test(claudeVersion)) {
+    return { available: false, backend: null, reason: `Claude version ${claudeVersion} on platform ${platform} is not verified for this executable` };
+  }
   if (!entry.backend) return { available: false, backend: null, reason: "Sandbox compatibility entry has no authorized write workspace backend" };
   // Older readers require enforcementVerified=true for shell-capable writes.
   // Never grant that bit to a file-only record, even on a partial downgrade.
-  if (entry.writeMode !== undefined || entry.fileContractHash !== undefined || entry.fileToolsVerified !== undefined || claudeVersion === "2.1.346") {
-    if (entry.enforcementVerified !== false || entry.writeMode !== FILE_MODE || entry.fileContractHash !== fileContractHash || entry.fileToolsVerified !== true) {
+  if (entry.writeMode === FILE_MODE) {
+    if (entry.enforcementVerified !== false || entry.fileContractHash !== fileContractHash || entry.fileToolsVerified !== true) {
       return { available: false, backend: null, reason: "File-only write contract is not verified" };
     }
     return { available: true, backend: entry.backend, writeMode: FILE_MODE, reason: null };
   }
-  if (entry.enforcementVerified !== true) return { available: false, backend: null, reason: "Sandbox enforcement has not been verified for this version and platform" };
-  return { available: true, backend: entry.backend, reason: null };
+  if (entry.writeMode !== SANDBOX_MODE || entry.enforcementVerified !== true ||
+      entry.fileContractHash !== undefined || entry.fileToolsVerified !== undefined) {
+    return { available: false, backend: null, reason: "Missing, unknown or conflicting write mode" };
+  }
+  return { available: true, backend: entry.backend, writeMode: SANDBOX_MODE, reason: null };
 }
 
 export async function createWriteSandboxSettings({ settingsPath, sourceRoot, isolatedRoot, artifactRoot, stateRoot }) {
@@ -101,10 +112,11 @@ export async function writeSandboxPreflight({ claudeExecutable = process.env.CLA
   const prerequisites = await probeSandboxPrerequisites(platform);
   if (!prerequisites.available) throw new WriteCapabilityUnavailableError(prerequisites.reason, { platform, policyVersion: SANDBOX_POLICY_VERSION, policyHash: sandboxPolicyHash() });
   const canonicalExecutable = await resolveExecutable(claudeExecutable), executableSha256 = createHash("sha256").update(await readFile(canonicalExecutable)).digest("hex");
-  if (!manifest.entries?.some(entry => entry.platform === platform && entry.executableSha256 === executableSha256)) throw new WriteCapabilityUnavailableError("Claude executable identity is not in the sandbox compatibility manifest", { platform, executableSha256, policyVersion: SANDBOX_POLICY_VERSION, policyHash: sandboxPolicyHash() });
+  const matches = binaryRecords(manifest, platform, executableSha256);
+  if (matches.length !== 1) throw new WriteCapabilityUnavailableError("Claude executable identity is missing or ambiguous in the sandbox compatibility manifest", { platform, executableSha256, policyVersion: SANDBOX_POLICY_VERSION, policyHash: sandboxPolicyHash() });
   const versionResult = await runCommand(canonicalExecutable, ["--version"], { timeoutMs: 10_000, env: preflightEnvironment() });
   if (versionResult.code !== 0) throw new WriteCapabilityUnavailableError(versionResult.stderr.trim() || "Could not determine Claude Code version");
-  const claudeVersion = /\b(\d+\.\d+\.\d+)\b/.exec(versionResult.stdout)?.[1];
+  const claudeVersion = /^(\d+\.\d+\.\d+)(?:\s|$)/.exec(versionResult.stdout.trim())?.[1];
   if (!claudeVersion) throw new WriteCapabilityUnavailableError("Claude Code returned an unrecognized version");
   const compatibility = evaluateSandboxCompatibility({ manifest, claudeVersion, executableSha256, platform, prerequisites });
   if (!compatibility.available) throw new WriteCapabilityUnavailableError(compatibility.reason, { claudeVersion, platform, policyVersion: SANDBOX_POLICY_VERSION, policyHash: sandboxPolicyHash() });

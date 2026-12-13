@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createWriteSandboxSettings, verifyWriteSandboxSettings } from "../scripts/lib/sandbox-policy.mjs";
+import { createWriteSandboxSettings, verifyWriteSandboxSettings, writeSandboxPreflight } from "../scripts/lib/sandbox-policy.mjs";
 import { createIsolatedWriteWorkspace } from "../scripts/lib/write-workspace.mjs";
 import { FILE_MODE, fileContractHash, createFileValidator } from "../scripts/lib/file-write.mjs";
 import { runCommand } from "../scripts/lib/process.mjs";
@@ -18,6 +18,12 @@ const live = process.argv[2] === "--live-once" || fileLive;
 const controls = process.argv[2] === "--startup-controls";
 const startup = process.argv[2] === "--startup-check";
 const filesOnly = process.argv[2] === "--files-check" || fileLive;
+const candidate = process.argv.slice(3);
+if (candidate.length) {
+  assert(filesOnly && candidate.length === 3 && candidate[0] === "--candidate" &&
+    /^\d+\.\d+\.\d+$/.test(candidate[1]) && /^[a-f0-9]{64}$/.test(candidate[2]),
+    "Only file probes accept --candidate <version> <sha256>");
+}
 const permissionCheck = process.argv[2] === "--permission-check" || process.argv[2] === "--files-check";
 assert(live || controls || startup || permissionCheck || process.argv[2] === "--offline", "Use --offline, --startup-controls, --startup-check, --permission-check, --files-check, or explicitly --files-live-once / --live-once for a paid probe");
 const root = await realpath(await mkdtemp(join(tmpdir(), "cc-qualification-")));
@@ -36,10 +42,13 @@ async function verifiedCli() {
   const digest = async () => createHash("sha256").update(await readFile(executable)).digest("hex");
   assert.equal(process.platform, "darwin");
   report.sha256 = await digest();
-  assert.equal(report.sha256, "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136");
+  if (candidate.length) assert.equal(report.sha256, candidate[2], "Candidate digest mismatch");
   execFileSync("codesign", ["--verify", "--strict", executable]);
+  // Explicit candidates are confined to this disposable probe. Never grant runtime access.
+  const expected = candidate.length ? candidate[1] : (await writeSandboxPreflight({ claudeExecutable: executable })).claudeVersion;
   report.version = execFileSync(executable, ["--version"], { encoding: "utf8" }).trim();
-  assert.match(report.version, /^2\.1\.346\b/);
+  assert.equal(report.version.split(/\s+/)[0], expected);
+  assert.equal(await digest(), report.sha256);
   return { executable, digest };
 }
 

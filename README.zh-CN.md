@@ -247,7 +247,7 @@ Claude 的 `error_max_turns` 等原始错误 subtype 会被保留并映射为稳
 
 | 平台 | 状态 | 说明 |
 | --- | --- | --- |
-| macOS | Claude 2.1.208（旧模式）；2.1.346（仅 files-v1） | 必须精确匹配二进制与策略 |
+| macOS | [已验收构建清单](config/sandbox-compatibility.json) | 精确匹配二进制、版本、策略和写入模式 |
 | Linux | read/review 为 CI 目标；write 默认不可用 | write 需要 bwrap+socat 及验证后的 manifest 条目 |
 | Windows | read/review 语法 CI；write 不支持 | 初版不承诺 native write sandbox |
 
@@ -267,7 +267,7 @@ npm run check
 可单独运行 `npm run check:reliability` 检查[可靠性回归](docs/invariants.md)。常规测试还会解包 npm 产物，用模拟 CLI 验证后台任务。[目标架构](docs/architecture.md)不代表当前版本已提供这些保证。
 
 在 macOS 上，可用 `node test/verify-sandbox-qualification.mjs --startup-check`
-检查指定的 Claude Code 2.1.346 构建。首次启动只允许预期的空目录变化，二次初始化
+检查已登记的 Claude Code 构建。首次启动只允许预期的空目录变化，二次初始化
 必须稳定。这个模式不发送用户任务，使用模拟结果验证补丁和丢弃流程，
 因此 `accepted: false` 符合预期。真实认证使用同一基线，之后受保护区域的任何
 变化都会导致失败。两种模式都不会更新兼容清单。
@@ -282,8 +282,11 @@ npm run check
 `files-v1` 仅开放 Read、Write，不开放命令执行、MCP 工具或会话续跑。
 它要求单独验证可执行文件和工具契约。运行
 `node test/verify-sandbox-qualification.mjs --files-check` 可进行本地回放。
-见[文件模式验收记录与限制](docs/file-write-qualification.md)。该模式仅向清单中精确匹配的
-macOS 2.1.346 二进制开放，不支持 Task Execution Lease。二进制变化后须重新认证。
+见[文件模式验收记录与限制](docs/file-write-qualification.md)。每个构建都需单独验收，
+同版本的不同二进制可分别登记。记录缺失或冲突时拒绝写入，不回退到命令模式。
+该模式不支持 Task Execution Lease。新 macOS 构建登记前，可用独立核实的版本号和哈希运行
+`node test/verify-sandbox-qualification.mjs --files-check --candidate <版本号> <SHA-256>`。
+此本地探测不会修改运行时权限。
 
 ## 故障排查
 

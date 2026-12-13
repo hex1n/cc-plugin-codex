@@ -3,7 +3,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { snapshotTree, summarizeChanges } from "./qualification-result.js";
 
-// Observed on first initialization of the pinned macOS 2.1.346 synthetic clone.
+// First-start baseline from the macOS synthetic clone qualification.
 // Only the startup phase may add these exact empty directories.
 const startupDirs = ["branches", "glab-cli", "objects/info/commit-graphs", "remotes", "worktrees"];
 
