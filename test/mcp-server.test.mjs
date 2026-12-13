@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
+import { prepareNegativePreflight } from "./helpers/negative-preflight.js";
 
 const serverPath = resolve("mcp/server.mjs");
 
@@ -185,8 +186,10 @@ test("background failures preserve plan subject and usage metadata through MCP",
   assert.equal(failure.review_kind, "plan"); assert.equal(failure.subject_label, "docs/plan.md"); assert.equal(failure.requested_model, "sonnet"); assert.deepEqual(failure.effective_models, ["claude-sonnet-test"]); assert.equal(failure.total_cost_usd, 0.02); assert.equal(failure.usage.output_tokens, 3);
 });
 
-test("MCP write rejects an unverified executable before workspace creation", async () => {
-  const fx = await fixture(), responses = await mcp(fx.env, [
+test("MCP write rejects an unverified executable before workspace creation", async t => {
+  const fx = await fixture();
+  await prepareNegativePreflight(t, dirname(fx.capture), fx.env);
+  const responses = await mcp(fx.env, [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "claude_write_task_start", arguments: { workspace_root: fx.workspace, task: "create agent-output.txt" } } }
   ]);

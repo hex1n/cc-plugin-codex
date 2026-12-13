@@ -14,6 +14,7 @@ import {
 } from "../scripts/lib/sandbox-policy.mjs";
 import { FILE_MODE, fileContractHash, createFileValidator } from "../scripts/lib/file-write.mjs";
 import { buildClaudeInvocation } from "../scripts/lib/claude.mjs";
+import { prepareNegativePreflight } from "./helpers/negative-preflight.js";
 
 const verifiedExecutableSha256 = "051c7f28871b158132ac03a6140f2f2ab4046b18ecc4f7a91a2ac4d54774551e";
 const compatibleManifest = {
@@ -104,12 +105,14 @@ test("write sandbox settings disable fallback and deny source and sensitive path
   assert(invocation.args.includes("acceptEdits")); assert.equal(invocation.args[invocation.args.indexOf("--model") + 1], "sonnet"); assert.equal(invocation.args[invocation.args.indexOf("--max-turns") + 1], "4"); assert.equal(invocation.args[invocation.args.indexOf("--max-budget-usd") + 1], "2.5");
 });
 
-test("runtime preflight rejects an unverified Claude version before workspace creation", async () => {
+test("runtime preflight rejects an unverified Claude version before workspace creation", async t => {
   const root = await mkdtemp(join(tmpdir(), "sandbox-preflight-test-")), fake = join(root, "claude"), manifestPath = join(root, "compatibility.json");
+  await prepareNegativePreflight(t, root);
   await writeFile(fake, "#!/bin/sh\necho '9.9.9 (Claude Code)'\n");
   await import("node:fs/promises").then(({ chmod }) => chmod(fake, 0o755));
   const fakeSha = createHash("sha256").update(await readFile(fake)).digest("hex");
-  await writeFile(manifestPath, `${JSON.stringify({ ...compatibleManifest, entries: [{ ...compatibleManifest.entries[0], executableSha256: fakeSha }] })}\n`);
+  const entry = { ...compatibleManifest.entries[0], platform: process.platform, executableSha256: fakeSha };
+  await writeFile(manifestPath, `${JSON.stringify({ ...compatibleManifest, entries: [entry] })}\n`);
   await assert.rejects(() => writeSandboxPreflight({ claudeExecutable: fake, compatibilityPath: manifestPath }), error => {
     assert.equal(error.errorKind, "write_capability_unavailable");
     assert.match(error.message, /version/i);
@@ -117,8 +120,9 @@ test("runtime preflight rejects an unverified Claude version before workspace cr
   });
 });
 
-test("a version-spoofing wrapper is rejected by executable identity before invocation", async () => {
+test("a version-spoofing wrapper is rejected by executable identity before invocation", async t => {
   const root = await mkdtemp(join(tmpdir(), "sandbox-identity-test-")), marker = join(root, "called"), fake = join(root, "claude"), manifestPath = join(root, "compatibility.json");
+  await prepareNegativePreflight(t, root);
   await writeFile(fake, `#!/bin/sh\ntouch ${marker}\necho '2.1.208 (Claude Code)'\n`); await chmod(fake, 0o755); await writeFile(manifestPath, `${JSON.stringify(compatibleManifest)}\n`);
   await assert.rejects(() => writeSandboxPreflight({ claudeExecutable: fake, compatibilityPath: manifestPath }), error => error.errorKind === "write_capability_unavailable" && /identity/i.test(error.message));
   await assert.rejects(() => stat(marker), error => error.code === "ENOENT");
