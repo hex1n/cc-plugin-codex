@@ -384,7 +384,7 @@ replaced with native Windows executables.
 
 | Platform | Status | Notes |
 | --- | --- | --- |
-| macOS | Claude 2.1.208 (legacy); 2.1.346 (files-v1 only) | Exact executable and policy identities required |
+| macOS | [Qualified builds](config/sandbox-compatibility.json) | Exact executable, version, policy and write mode required |
 | Linux | Read/review CI-targeted; write unavailable by default | Write needs bwrap+socat and a verified manifest entry |
 | Windows | Read/review syntax CI-targeted; write unsupported | No native write sandbox is claimed |
 
@@ -413,7 +413,7 @@ Run `npm run check:reliability` for the [offline regressions](docs/invariants.md
 The standard suite also runs a detached task with a fake CLI from an unpacked
 npm archive. The [target architecture](docs/architecture.md) is not a runtime guarantee.
 
-For the pinned macOS Claude Code 2.1.346 build, run
+For an already qualified macOS Claude Code build, run
 `node test/verify-sandbox-qualification.mjs --startup-check` to check first-start
 directories and require a stable second initialization. This sends no user task.
 The patch and discard steps are simulated locally; `accepted: false` is expected.
@@ -433,8 +433,11 @@ The `files-v1` mode allows Read and Write only, without shell,
 MCP tools or session resume. It requires separate binary and tool-contract
 verification. Run `node test/verify-sandbox-qualification.mjs --files-check`
 for local replay. See [file-only evidence and limits](docs/file-write-qualification.md).
-Only the pinned macOS 2.1.346 binary is admitted for this mode. Task execution
-leases are not supported. A changed binary requires a new qualification.
+Each build needs its own verified entry, including rebuilds of the same version.
+Missing or conflicting entries deny writes; there is no fallback to shell mode.
+Task execution leases are not supported. To test a new macOS build before
+registration, run `node test/verify-sandbox-qualification.mjs --files-check --candidate <version> <sha256>`
+with independently verified values. This local probe never changes runtime permissions.
 
 ## Troubleshooting
 

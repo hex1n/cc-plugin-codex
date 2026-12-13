@@ -23,6 +23,11 @@ try {
   await mkdir(dirname(jobArtifacts(cwd, attempt.id).stdoutPath), { recursive: true });
   await runWorker(cwd, attempt.id, {
     ...worker,
+    // This isolated storage contract uses only the generated fake, never the installed CLI.
+    verifyWrite(job, request) {
+      if (!job.write || mode !== "write" || request.claudeExecutable !== join(root, "fake.mjs") ||
+          request.executionCwd !== job.isolatedRoot || job.sandboxVerified !== false) throw new Error("Unexpected SQLite fixture");
+    },
     takeJobRequest: worker.bindRequest({
       prompt: "synthetic task", claudeExecutable: join(root, "fake.mjs"), controlRoot: runtime.controlRoot,
       taskExecution: { mcpConfigPath: runtime.mcpConfigPath }, taskStatePath: runtime.statePath,

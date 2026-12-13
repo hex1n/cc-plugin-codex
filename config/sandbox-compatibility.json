@@ -8,6 +8,7 @@
       "platform": "darwin",
       "executableSha256": "051c7f28871b158132ac03a6140f2f2ab4046b18ecc4f7a91a2ac4d54774551e",
       "backend": "standalone-clone-v1",
+      "writeMode": "sandbox-v1",
       "enforcementVerified": true,
       "verifiedAt": "2026-07-14",
       "evidence": [

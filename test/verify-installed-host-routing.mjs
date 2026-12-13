@@ -102,7 +102,8 @@ child.once("close", code => { process.exitCode = code ?? 1; });
 `);
 
 const manifestPath = join(pluginRoot, "config", "sandbox-compatibility.json"), manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-manifest.entries = [{ ...manifest.entries[0], claudeVersion: "9.9.9", executableSha256: createHash("sha256").update(await readFile(fake)).digest("hex"), verifiedAt: "fixture-only" }];
+manifest.entries = [{ platform: process.platform, backend: "standalone-clone-v1", writeMode: "sandbox-v1", enforcementVerified: true,
+  claudeVersion: "9.9.9", executableSha256: createHash("sha256").update(await readFile(fake)).digest("hex"), verifiedAt: "fixture-only" }];
 await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 const mcpConfigPath = join(pluginRoot, ".mcp.json"), mcpConfig = JSON.parse(await readFile(mcpConfigPath, "utf8"));
 mcpConfig.mcpServers["cc-plugin-codex"].command = process.execPath;

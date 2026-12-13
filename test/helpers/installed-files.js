@@ -5,19 +5,18 @@ import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const expectedSha = "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136";
 const sha = data => createHash("sha256").update(data).digest("hex");
 
 export async function verifyInstalledFiles({ pluginRoot, workspace, root, liveFiles, command, withSession, codexExecutable }) {
   const executable = await realpath(join(homedir(), ".local/bin/claude"));
-  assert.equal(sha(await readFile(executable)), expectedSha);
+  const expectedSha = sha(await readFile(executable));
   await command("codesign", ["--verify", "--strict", executable], workspace);
   const load = name => import(pathToFileURL(join(pluginRoot, "scripts/lib", name + ".mjs")).href);
   const { writeSandboxPreflight } = await load("sandbox-policy");
   const { FILE_MODE, FILE_CAPABILITY, createFileValidator } = await load("file-write");
   const preflight = await writeSandboxPreflight({ claudeExecutable: executable });
   assert.equal(preflight.writeMode, FILE_MODE);
-  assert.equal(preflight.claudeVersion, "2.1.346");
+  assert.equal(preflight.executableSha256, expectedSha);
   // A temporary Codex home does not necessarily set PLUGIN_DATA for MCP.
   // Scope paths on this disposable install only. Do not replace the server,
   // launch arguments, executable identity, or compatibility manifest.
@@ -39,7 +38,7 @@ export async function verifyInstalledFiles({ pluginRoot, workspace, root, liveFi
       const doctor = await call("claude_doctor", { workspace_root: workspace });
       report.installed = await realpath(doctor.plugin.root) === await realpath(pluginRoot);
       report.authenticated = doctor.claude.authenticated;
-      report.versionMatch = /^2\.1\.346\b/.test(doctor.claude.version);
+      report.versionMatch = doctor.claude.version?.split(/\s+/)[0] === preflight.claudeVersion;
       report.isolatedState = doctor.state.root === state;
       assert(report.installed && report.authenticated && report.versionMatch && report.isolatedState,
         "Installed plugin, authentication, version or state isolation not confirmed");

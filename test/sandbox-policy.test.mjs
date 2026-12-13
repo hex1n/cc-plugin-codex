@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   SANDBOX_POLICY_VERSION,
+  SANDBOX_MODE,
   createWriteSandboxSettings,
   evaluateSandboxCompatibility,
   sandboxPolicyHash,
@@ -21,7 +22,7 @@ const compatibleManifest = {
   schemaVersion: 1,
   policyVersion: SANDBOX_POLICY_VERSION,
   policyHash: sandboxPolicyHash(),
-  entries: [{ claudeVersion: "2.1.208", platform: "darwin", executableSha256: verifiedExecutableSha256, backend: "standalone-clone-v1", enforcementVerified: true }]
+  entries: [{ claudeVersion: "2.1.208", platform: "darwin", executableSha256: verifiedExecutableSha256, backend: "standalone-clone-v1", writeMode: SANDBOX_MODE, enforcementVerified: true }]
 };
 
 test("file-only admission binds the executable, policy and separately verified tool contract", () => {
@@ -35,23 +36,39 @@ test("file-only admission binds the executable, policy and separately verified t
   }
 });
 
-test("shipped files-v1 grant is exclusive to the qualified Darwin binary and never permits a shell", async () => {
+test("every shipped file-only record requires an exact identity and never implies a shell", async () => {
   const manifest = JSON.parse(await readFile("config/sandbox-compatibility.json", "utf8"));
   const entries = manifest.entries.filter(entry => entry.writeMode === FILE_MODE);
-  assert.equal(entries.length, 1);
-  const [entry] = entries;
-  assert.equal(entry.enforcementVerified, false);
-  const identity = { platform: "darwin", claudeVersion: "2.1.346",
-    executableSha256: "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136" };
-  const evaluate = patch => evaluateSandboxCompatibility({ manifest, prerequisites: { available: true }, ...identity, ...patch });
-  assert.equal(evaluate({}).writeMode, FILE_MODE);
-  for (const patch of [{ platform: "linux" }, { claudeVersion: "2.1.347" }, { executableSha256: "0".repeat(64) }]) {
-    assert.equal(evaluate(patch).available, false);
+  assert(entries.length > 0);
+  for (const entry of entries) {
+    const { platform, claudeVersion, executableSha256, backend } = entry;
+    const identity = { platform, claudeVersion, executableSha256 };
+    const evaluate = patch => evaluateSandboxCompatibility({ manifest, prerequisites: { available: true }, ...identity, ...patch });
+    assert.equal(evaluate({}).writeMode, FILE_MODE);
+    for (const patch of [{ platform: "unknown" }, { claudeVersion: "0.0.0" }, { executableSha256: "0".repeat(64) }]) {
+      assert.equal(evaluate(patch).available, false);
+    }
+    const stripped = { ...identity, backend, enforcementVerified: true };
+    for (const candidate of [stripped, { ...entry, enforcementVerified: true }, { ...entry, fileContractHash: "stale" },
+      { ...entry, writeMode: SANDBOX_MODE, enforcementVerified: true }]) {
+      assert.equal(evaluate({ manifest: { ...manifest, entries: [candidate] } }).available, false);
+    }
   }
-  const legacy = { ...identity, backend: entry.backend, enforcementVerified: true };
-  for (const candidate of [legacy, { ...entry, enforcementVerified: true }, { ...entry, fileContractHash: "stale" }]) {
-    assert.equal(evaluate({ manifest: { ...manifest, entries: [candidate] } }).available, false);
-  }
+});
+
+test("multiple CLI releases and same-version rebuilds are independent grants", () => {
+  const file = { ...compatibleManifest.entries[0], writeMode: FILE_MODE, fileContractHash,
+    fileToolsVerified: true, enforcementVerified: false };
+  const builds = ["7.8.9", "7.8.10", "7.8.10"].map((claudeVersion, i) => ({
+    ...file, claudeVersion, executableSha256: String(i + 1).repeat(64)
+  }));
+  const evaluate = (identity, entries = builds) => evaluateSandboxCompatibility({
+    ...identity, prerequisites: { available: true }, manifest: { ...compatibleManifest, entries }
+  });
+  for (const build of builds) assert.equal(evaluate(build).writeMode, FILE_MODE);
+  assert.equal(evaluate({ ...builds[0], claudeVersion: builds[1].claudeVersion }).available, false);
+  assert.equal(evaluate({ ...builds[1], executableSha256: "a".repeat(64) }).available, false);
+  assert.equal(evaluate(builds[0], [...builds, { ...builds[0], claudeVersion: "7.8.11" }]).available, false);
 });
 
 test("file-only invocation rejects resume, leases and unexpected tool events", () => {
@@ -70,7 +87,7 @@ test("file-only invocation rejects resume, leases and unexpected tool events", (
 });
 
 test("sandbox compatibility fails closed on version, platform, policy, or prerequisites", () => {
-  assert.deepEqual(evaluateSandboxCompatibility({ manifest: compatibleManifest, claudeVersion: "2.1.208", executableSha256: verifiedExecutableSha256, platform: "darwin", prerequisites: { available: true } }), { available: true, backend: "standalone-clone-v1", reason: null });
+  assert.deepEqual(evaluateSandboxCompatibility({ manifest: compatibleManifest, claudeVersion: "2.1.208", executableSha256: verifiedExecutableSha256, platform: "darwin", prerequisites: { available: true } }), { available: true, backend: "standalone-clone-v1", writeMode: SANDBOX_MODE, reason: null });
   for (const input of [
     { claudeVersion: "2.1.209", platform: "darwin", prerequisites: { available: true }, reason: /version/i },
     { claudeVersion: "2.1.208", platform: "linux", prerequisites: { available: true }, reason: /platform|compatibility/i },
