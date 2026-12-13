@@ -12,7 +12,8 @@ if (args.includes("--resume")) {
     if (record?.status === "resuming" && record?.sessionId === "readonly-checkpoint-session") parentStatusAtInvocation = record.status;
   }
 }
-await appendFile(process.env.TEST_CLAUDE_INVOCATIONS, JSON.stringify({ args, cwd: process.cwd(), parentStatusAtInvocation }) + "\\n");
+let prompt = ""; for await (const chunk of process.stdin) prompt += chunk;
+await appendFile(process.env.TEST_CLAUDE_INVOCATIONS, JSON.stringify({ args, prompt, cwd: process.cwd(), parentStatusAtInvocation }) + "\\n");
 if (configIndex < 0) throw new Error("missing task execution MCP config");
 const config = JSON.parse(await readFile(args[configIndex + 1], "utf8"));
 const spec = config.mcpServers.task_execution;

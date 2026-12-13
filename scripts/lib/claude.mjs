@@ -49,7 +49,7 @@ export function parseClaudeJson(stdout, { schemaPath = null } = {}) {
   }
   return parsed;
 }
-export function buildClaudeInvocation(profile, prompt, { resume, continueSession, write, writeMode, model, effort, maxTurns, maxBudgetUsd, schemaPath, stream = false, settingsPath = null, settingSources = null, reviewEvidence = null, taskExecution = null, claudeExecutable = CLAUDE_CLI.executable } = {}) {
+export function buildClaudeInvocation(profile, prompt, { delegated = false, resume, continueSession, write, writeMode, model, effort, maxTurns, maxBudgetUsd, schemaPath, stream = false, settingsPath = null, settingSources = null, reviewEvidence = null, taskExecution = null, claudeExecutable = CLAUDE_CLI.executable } = {}) {
   if (writeMode !== undefined && (writeMode !== FILE_MODE || profile !== "task" || !write || !stream ||
       !settingsPath || settingSources !== "" || resume || continueSession || reviewEvidence || taskExecution || schemaPath)) {
     throw new Error("Invalid file-only invocation");
@@ -71,15 +71,16 @@ export function buildClaudeInvocation(profile, prompt, { resume, continueSession
     ...(profile === "task" && write ? ["--permission-mode", "acceptEdits"] : CLAUDE_CLI.profiles[profile]),
     ...(taskExecution ? ["--strict-mcp-config", "--mcp-config", taskExecution.mcpConfigPath, "--allowedTools", TASK_EXECUTION_QUALIFIED_TOOLS.join(",")] : []),
   ];
-  const session = resume ? ["--resume", resume] : continueSession ? ["--continue"] : [];
+  const ephemeral = delegated && !taskExecution && writeMode !== FILE_MODE;
+  const session = resume ? ["--resume", resume] : continueSession ? ["--continue"] : ephemeral ? ["--no-session-persistence"] : [];
   const runtime = [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(maxTurns ? ["--max-turns", String(maxTurns)] : []), ...(maxBudgetUsd ? ["--max-budget-usd", String(maxBudgetUsd)] : [])];
   const schema = schemaPath ? ["--json-schema", schemaForClaudeCli(schemaPath)] : [];
   const settings = [...(settingSources !== null ? ["--setting-sources", settingSources] : []), ...(settingsPath ? ["--settings", settingsPath] : [])];
   const baseArgs = stream || reviewEvidence || taskExecution ? ["--print", "--output-format", "stream-json", "--verbose"] : CLAUDE_CLI.baseArgs;
   return { command: claudeExecutable, args: [...baseArgs, ...profileArgs, ...session, ...runtime, ...schema, ...settings], stdin: prompt };
 }
-export async function runClaude({ profile, prompt, cwd, executionCwd = cwd, timeoutMs, resume, continueSession, write, model, effort, maxTurns, maxBudgetUsd, schemaPath, reviewEvidence = null, leaseStatePath = null, taskExecution = null, taskStatePath = null }) {
-  const invocation = buildClaudeInvocation(profile, prompt, { resume, continueSession, write, model, effort, maxTurns, maxBudgetUsd, schemaPath, reviewEvidence, taskExecution });
+export async function runClaude({ profile, prompt, cwd, executionCwd = cwd, timeoutMs, delegated = false, resume, continueSession, write, model, effort, maxTurns, maxBudgetUsd, schemaPath, reviewEvidence = null, leaseStatePath = null, taskExecution = null, taskStatePath = null }) {
+  const invocation = buildClaudeInvocation(profile, prompt, { delegated, resume, continueSession, write, model, effort, maxTurns, maxBudgetUsd, schemaPath, reviewEvidence, taskExecution });
   const initValidator = reviewEvidence ? createReviewInitValidator() : null;
   let malformedStream = false;
   const parser = reviewEvidence ? createStreamJsonParser({ onEvent: event => initValidator.observe(event), onMalformed: () => { malformedStream = true; } }) : null;
@@ -152,7 +153,7 @@ export async function startClaudeJob({ profile, prompt, cwd, executionCwd = cwd,
     ({ pid: workerPid } = await spawnDetachedSilent(process.execPath, [worker, cwd, job.id], { cwd, env: process.env }));
     const identity = workerIdentity(workerPid);
     if (!identity) throw new Error("Cannot verify detached worker identity on this host");
-    await writeJobRequest(job, { profile, prompt, executionCwd, resume: resume ?? null, continueSession: Boolean(continueSession), write: Boolean(write), model: model ?? null, effort: effort ?? null, maxTurns: maxTurns ?? null, maxBudgetUsd: maxBudgetUsd ?? null, schemaPath: schemaPath ?? null, settingsPath, settingSources, reviewEvidence, leaseStatePath, reviewControlRoot, taskExecution, taskStatePath, taskControlRoot, claudeExecutable, finalizeWrite, stream: true });
+    await writeJobRequest(job, { profile, prompt, delegated: Boolean(disclosure?.delegation_sha256), executionCwd, resume: resume ?? null, continueSession: Boolean(continueSession), write: Boolean(write), model: model ?? null, effort: effort ?? null, maxTurns: maxTurns ?? null, maxBudgetUsd: maxBudgetUsd ?? null, schemaPath: schemaPath ?? null, settingsPath, settingSources, reviewEvidence, leaseStatePath, reviewControlRoot, taskExecution, taskStatePath, taskControlRoot, claudeExecutable, finalizeWrite, stream: true });
     const activation = await transitionJob(cwd, job.id, ["starting"], current => ({
       ...current, pid: workerPid, workerPid, workerIdentity: identity, status: "running", timeoutMs,
       deadlineAt: new Date(Date.now() + timeoutMs).toISOString(), startedAt: new Date().toISOString()

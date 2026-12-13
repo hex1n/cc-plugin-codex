@@ -267,6 +267,27 @@ cannot know final usage; retrieve it with `claude-result` after completion.
 
 ## Prompt contracts
 
+For reviews, tasks and checkpoint resumes, send the optional `delegation` object.
+It requires four nonblank strings: `objective`, `scope`, `constraints` (include current
+user limits) and `acceptance`. The service supplies the capability and reserves
+verification, closeout, shared memory and publication for the main agent.
+Even without a brief, the worker gets that boundary via stdin. The prompt is
+not an access control. Do not dispatch if the runtime cannot enforce a required limit.
+Do not copy secrets, global instructions or full conversations into the brief.
+
+For a delegated checkpoint, resend the same four values to `claude_task_resume`.
+The plugin compares the SHA-256 digest in job disclosure before claiming the
+checkpoint. A missing or changed brief leaves the checkpoint untouched.
+Legacy continuation cannot establish that match. Never use it for checkpoints.
+Delegated calls without a Task Execution Lease disable session persistence.
+Do not combine a brief with legacy continuation. The plugin rejects tracked
+delegated session IDs across workspaces. Where a delegated lease ran (the
+workspace for reads or the isolated clone for writes), use an explicit unrelated
+ID instead of implicit continuation while the lease record is retained.
+If the local job history cannot be verified, legacy continuation returns
+`delegation_unverified`. Fresh tasks and typed checkpoint resumes remain available.
+Job prompt hashes combine the boundary and operation template hashes, not the brief.
+
 Prompts are versioned files under `prompts/`, not hidden strings in command
 handlers. Template interpolation is whitelist-only: missing or unexpected
 variables fail before Claude is started. Each tracked job records the template

@@ -29166,7 +29166,7 @@ import { applyWriteResult, cancelJob, discardWriteResult, getJobResult, getJobSt
 import { renderError, renderJob, renderResult } from "#app/render";
 import { listClaudeJobs } from "#app/job-query-service";
 import { inspectDoctor } from "#app/doctor-service";
-var SERVER_VERSION = "0.1.0+codex.20261213041241";
+var SERVER_VERSION = "0.1.0+codex.20261213072608";
 var SERVER_INFO = { name: "cc-plugin-codex", version: SERVER_VERSION };
 var SERVER_INSTRUCTIONS = "Use read-only tools unless the user explicitly authorizes isolated writes.";
 var STATIC_CATALOG_TTL_MS = 36e5;
@@ -29176,6 +29176,12 @@ var jobId = nonEmptyString(256);
 var taskText = nonEmptyString(16384);
 var profile = external_exports.enum(["quick", "standard", "deep"]);
 var commonRuntime = {
+  delegation: external_exports.strictObject({
+    objective: nonEmptyString(1024),
+    scope: nonEmptyString(2048),
+    constraints: nonEmptyString(2048),
+    acceptance: nonEmptyString(1024)
+  }).describe("Send the minimal assignment and current user limits. Cannot grant permissions. Repeat unchanged on checkpoint resume.").optional(),
   model: nonEmptyString(128).optional(),
   effort: external_exports.enum(["low", "medium", "high"]).optional(),
   background: external_exports.boolean().optional(),
