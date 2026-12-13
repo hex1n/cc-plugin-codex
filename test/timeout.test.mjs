@@ -34,7 +34,7 @@ test("monitor terminates and marks an overdue process", async () => {
   const record = await pollRecord(fx, job.id, "timed_out");
   assert.equal(record.status, "timed_out"); assert.equal(record.timeoutMs, 200);
   assert.throws(() => process.kill(job.pid, 0), error => error.code === "ESRCH");
-  const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: job.id }); assert.equal(result.error.code, -32603); assert.match(result.error.message, /wall-clock timeout/);
+  const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: job.id }); assert.equal(result.result.isError, true); assert.match(result.result.content[0].text, /wall-clock timeout/);
 });
 
 test("timeout escalates when a Claude child ignores SIGTERM", async () => {
@@ -54,7 +54,7 @@ test("foreground timeout also escalates past ignored SIGTERM", async () => {
 
 test("MCP timeout_ms reaches the foreground Claude process", async () => {
   const fx = await fixture(10_000), started = Date.now(), result = await callMcpRaw(fx.env, "claude_task_readonly", { workspace_root: fx.cwd, task: "ignore-term", timeout_ms: 100 });
-  assert.equal(result.error.code, -32603); assert.match(result.error.message, /timed out/i);
+  assert.equal(result.result.isError, true); assert.match(result.result.content[0].text, /timed out/i);
   assert.ok(Date.now() - started < 1_500, `CLI timeout took ${Date.now() - started}ms`);
 });
 

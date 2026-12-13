@@ -1,0 +1,3 @@
+# The bundle check compares the checked-in artifacts byte for byte with esbuild.
+mcp/source/** text eol=lf
+mcp/dist/** text eol=lf

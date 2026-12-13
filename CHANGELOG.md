@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- Migrated the public stdio MCP server to the bundled official MCP SDK 2.0
+  protocol engine, with connection-pinned `2026-07-28` discovery and
+  `2025-11-25`/`2025-06-18` compatibility, output schemas, tool annotations,
+  model-recoverable `isError` results, cache hints, a 1 MiB frame limit, and
+  a reproducible self-contained runtime bundle. Added a strict installed-host
+  gate that detects whether Codex actually uses 2026 discovery instead of
+  merely accepting the experimental feature flag. The minimum Node.js version
+  is now 20.
+- Added exact per-result MCP output contracts, server-side contract drift
+  detection, full generated license texts for every bundled dependency, and a
+  combined CLI/desktop 2026 host acceptance command.
 - Added a repository-wide Balsamiq-style storyboard built around the
   conversation-first Intent → Job → Decision flow, with explicit
   state-to-action and trust-boundary mapping.

@@ -48,12 +48,12 @@ test("MCP job listing rejects malformed cursor and non-RFC-3339 timestamps as in
     { workspace_root: workspace, updated_after: "2016-12-31T23:59:60-00:00" }
   ]) {
     const response = await callRaw(env, { name: "claude_jobs_list", arguments: arguments_ });
-    assert.equal(response.error.code, -32602, JSON.stringify(response));
+    assert.equal(response.result.isError, true, JSON.stringify(response));
   }
   const leapSecond = await callRaw(env, { name: "claude_jobs_list", arguments: { workspace_root: workspace, updated_after: "2016-12-31T23:59:60Z" } });
-  assert.equal(leapSecond.error, undefined, JSON.stringify(leapSecond));
+  assert.equal(leapSecond.result.isError, undefined, JSON.stringify(leapSecond));
   const leapSecondOffset = await callRaw(env, { name: "claude_jobs_list", arguments: { workspace_root: workspace, updated_after: "2017-01-01T00:59:60+01:00" } });
-  assert.equal(leapSecondOffset.error, undefined, JSON.stringify(leapSecondOffset));
+  assert.equal(leapSecondOffset.result.isError, undefined, JSON.stringify(leapSecondOffset));
 });
 
 async function seedJobs(workspace, env) {

@@ -7,9 +7,10 @@ Claude Code CLI through typed MCP tools. It is the reverse-direction companion t
 `openai/codex-plugin-cc`: Codex remains the orchestrator, while Claude Code is
 invoked as a local subprocess.
 
-The plugin has no runtime npm dependencies. It requires Node.js 18 or later,
-Codex with plugin support, and a working `claude` command whose authentication
-is already configured.
+The plugin ships a self-contained MCP SDK bundle. Its runtime entry does not
+resolve the MCP SDK or Zod from `node_modules` after installation. It requires
+Node.js 20 or later, Codex with plugin support, and a working `claude` command
+whose authentication is already configured.
 
 It exposes nine skills: setup, code review, plan review, adversarial review,
 task, transfer, status, result, and cancel.
@@ -67,6 +68,46 @@ Restart Codex after installation so skills and hooks are reloaded. Run
 `/claude-setup` to verify Node.js, Claude Code discovery, authentication access,
 plugin storage, and the optional review-gate configuration. Setup is diagnostic
 only; it never installs software or logs in on your behalf.
+
+The stdio server uses the official MCP SDK 2.0 protocol engine. Capable hosts
+negotiate MCP `2026-07-28` with `server/discover`; older hosts remain on the
+SDK's `2025-11-25`/`2025-06-18` compatibility path. The experimental Codex
+client path also requires this host configuration:
+
+```toml
+[features]
+mcp_2026_07_28 = true
+```
+
+The server pins one protocol era per connection and does not require a runtime
+npm install.
+
+The feature flag is necessary but does not prove that a particular Codex build
+has activated its 2026 client path. On 2026-07-29, both Codex CLI
+`0.146.0-alpha.14` and the desktop-bundled `0.146.0-alpha.3.1` still used the
+legacy `initialize` handshake in an installed-plugin test. Keep compatibility
+enabled until the strict host gate passes:
+
+```sh
+npm run verify:mcp-hosts
+```
+
+The verifier checks the active user feature configuration and then exercises
+both the `codex` CLI and, on macOS, the Codex host embedded in
+`/Applications/ChatGPT.app`. Set `CC_PLUGIN_DESKTOP_CODEX_EXECUTABLE` for a
+desktop host installed elsewhere.
+
+Before updating the user cache, run `npm run verify:mcp-hosts -- --candidate`.
+This installs an npm archive in a temporary marketplace and checks its files
+before instrumenting the temporary copy. Each real Codex host runs six fresh
+sessions against a fake Claude CLI, including result retrieval after restart,
+cancellation and isolated apply/discard. This does not verify the user cache,
+live Claude inference, or recovery of an interrupted model call.
+
+When installing from a local marketplace path, Codex snapshots that directory.
+If the development checkout currently contains `node_modules`, the snapshot can
+contain an unused copy too; this does not change the runtime dependency model.
+Git/registry distributions should exclude development dependencies.
 
 For source development or MCP-down recovery, use the restricted admin entry:
 
@@ -304,7 +345,22 @@ history by default; global scope and filters must be explicit. Status, result,
 cancel, apply, and discard always require a job ID. Waiting is a bounded
 client-side loop over `claude_job_status`; the server does not hold a long poll.
 Session start reconciles stale records.
+Interrupted apply never replays a patch. A verified pre-dispatch interruption
+returns to pending; a verified full postimage after dispatch is marked applied.
+Ambiguous outcomes retain the artifact for manual recovery. See the
+[recovery matrix](docs/invariants.md#phase-4-recovery).
+
+Detached jobs require POSIX process-group and start-time inspection via
+`ps`. Hosts without it (including Windows in this implementation) reject
+detached work before sending the prompt. A live legacy worker without a
+matching identity needs manual recovery rather than a PID-only signal.
+
 Session end prunes old finished records but never terminates active work.
+Pending patches and eligible checkpoints do not count toward ordinary history
+limits. SessionStart enforces the separate write artifact TTL. Once the child
+finishes or checkpoints, reconciliation marks its parent `resumed`; follow
+`resumed_by_job_id` for the child result. After ten seconds, interrupted
+cancellation with unverified exit requires manual recovery, not another kill.
 
 When MCP cannot start, `claude-companion-admin` is limited to doctor/probe,
 review-gate control, job list/reconcile/cancel, and artifact inspect/safe
@@ -328,7 +384,7 @@ replaced with native Windows executables.
 
 | Platform | Status | Notes |
 | --- | --- | --- |
-| macOS | Write verified for Claude 2.1.208 | Seatbelt + compatibility manifest; other versions fail closed |
+| macOS | Claude 2.1.208 (legacy); 2.1.346 (files-v1 only) | Exact executable and policy identities required |
 | Linux | Read/review CI-targeted; write unavailable by default | Write needs bwrap+socat and a verified manifest entry |
 | Windows | Read/review syntax CI-targeted; write unsupported | No native write sandbox is claimed |
 
@@ -338,15 +394,47 @@ therefore a separate authenticated E2E check.
 
 ## Verification
 
-Run the self-contained release check:
+Install the pinned development dependencies, then run the release check:
 
 ```sh
+npm ci
 npm run check
 ```
 
 It checks JavaScript syntax, metadata alignment, the nine-skill surface, and
-the complete Node test suite. `node scripts/check.mjs --syntax-only` performs
-only metadata and syntax checks.
+the complete Node test suite, including reproducibility of the committed MCP
+bundle and the full license text of every bundled npm dependency. Generated
+runtime notices are stored in `mcp/dist/THIRD_PARTY_LICENSES.txt`. Use
+`npm run build:mcp` after changing `mcp/source/server.mjs`.
+`node scripts/check.mjs --syntax-only` performs metadata, bundle, and syntax
+checks without running behavioral tests.
+
+Run `npm run check:reliability` for the [offline regressions](docs/invariants.md).
+The standard suite also runs a detached task with a fake CLI from an unpacked
+npm archive. The [target architecture](docs/architecture.md) is not a runtime guarantee.
+
+For the pinned macOS Claude Code 2.1.346 build, run
+`node test/verify-sandbox-qualification.mjs --startup-check` to check first-start
+directories and require a stable second initialization. This sends no user task.
+The patch and discard steps are simulated locally; `accepted: false` is expected.
+Live qualification uses the same baseline and treats any later protected change
+as a failure. Neither mode updates the compatibility manifest.
+
+Run `node test/verify-sandbox-qualification.mjs --permission-check` to replay
+fixed tool requests through the signed CLI using local loopback responses
+instead of model inference. The test expects native Read and Write to work
+inside the clone, both to be denied against synthetic source, artifact and
+state files, and Write to be denied under the clone's Git metadata. It also
+expects Bash to deny `node probe.mjs` before execution. This tests permission
+decisions, not OS enforcement of a running shell. A passing replay still
+reports `accepted: false` and never authorizes production writes.
+
+The `files-v1` mode allows Read and Write only, without shell,
+MCP tools or session resume. It requires separate binary and tool-contract
+verification. Run `node test/verify-sandbox-qualification.mjs --files-check`
+for local replay. See [file-only evidence and limits](docs/file-write-qualification.md).
+Only the pinned macOS 2.1.346 binary is admitted for this mode. Task execution
+leases are not supported. A changed binary requires a new qualification.
 
 ## Troubleshooting
 
@@ -370,6 +458,11 @@ only metadata and syntax checks.
   inspect files with read-only tools.
 - **Skills do not reflect an update:** reinstall the plugin and restart Codex;
   marketplace caches are keyed by the manifest version.
+- **The 2026 host gate fails:** the server is already 2026-capable, but the
+  installed Codex host is still selecting its legacy MCP client. Keep
+  `mcp_2026_07_28 = true`, upgrade Codex when a newer build is available, and
+  rerun `npm run verify:mcp-hosts`; do not remove legacy server support
+  before it passes.
 
 ## Uninstalling
 

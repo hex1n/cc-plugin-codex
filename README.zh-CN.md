@@ -4,7 +4,7 @@
 
 `cc-plugin-codex` 让 Codex 通过 typed MCP 工具，把代码审查和项目任务委托给已登录的 Claude Code CLI。它是 `openai/codex-plugin-cc` 的反向配套插件：Codex 仍然负责编排，Claude Code 则作为本地子进程运行。
 
-本插件没有运行时 npm 依赖。它要求 Node.js 18 或更高版本、支持插件的 Codex，以及已经完成认证且可以正常运行的 `claude` 命令。
+本插件随包携带自包含 MCP SDK bundle；安装后，运行入口不会从 `node_modules` 解析 MCP SDK 或 Zod。它要求 Node.js 20 或更高版本、支持插件的 Codex，以及已经完成认证且可以正常运行的 `claude` 命令。
 
 插件提供九个技能：环境诊断、代码审查、方案审查、对抗性审查、任务委托、会话移交、任务状态、结果读取和任务取消。
 
@@ -50,6 +50,37 @@ codex plugin add cc-plugin-codex@personal --json
 重新安装会刷新版本化本机缓存；完成后仍需重启 Codex，使 Skills 和 hooks 重新加载。
 
 安装后重启 Codex，使技能和 hooks 重新加载。运行 `/claude-setup` 可检查 Node.js、Claude Code、认证访问、插件存储和可选 review gate 配置。setup 只做诊断，不会替你安装软件或登录 Claude Code。
+
+stdio server 使用官方 MCP SDK 2.0 协议内核。支持新版的 host 会通过 `server/discover` 协商 MCP `2026-07-28`；旧 host 继续使用 SDK 的 `2025-11-25`/`2025-06-18` 兼容路径。Codex 的实验性新版 client 路径还需要启用：
+
+```toml
+[features]
+mcp_2026_07_28 = true
+```
+
+server 会为每条连接固定一个协议代际，运行时不需要执行 npm install。
+
+实验开关是必要条件，但不能证明某个 Codex 构建已经实际启用 2026 client 路径。
+截至 2026-07-29，Codex CLI `0.146.0-alpha.14` 和桌面内嵌的
+`0.146.0-alpha.3.1` 在安装态测试中仍使用旧 `initialize` 握手。严格宿主门禁通过前，
+应继续保留兼容路径：
+
+```sh
+npm run verify:mcp-hosts
+```
+
+该验收会检查当前用户的实验开关配置，并分别测试 `codex` CLI；在 macOS 上还会测试
+`/Applications/ChatGPT.app` 内嵌的 Codex host。其他安装位置可通过
+`CC_PLUGIN_DESKTOP_CODEX_EXECUTABLE` 显式指定。
+
+更新用户缓存前，可运行 `npm run verify:mcp-hosts -- --candidate`。脚本通过临时
+marketplace 安装 npm 包，逐文件核对后只在临时副本上接入测试探针。每个真实 Codex
+宿主启动六次独立会话，对接模拟 Claude CLI，验证重启后取回结果、取消、隔离应用和
+丢弃。它不验证用户缓存、真实模型推理或中断后的模型续跑。
+
+从本地 marketplace 路径安装时，Codex 会快照该目录。如果开发 checkout 当时包含
+`node_modules`，快照也可能携带一份未被使用的副本；这不改变运行时依赖模型。
+Git/registry 发布物应排除开发依赖。
 
 开发源码或 MCP 故障恢复时，只使用受限 admin 入口：
 
@@ -182,11 +213,17 @@ Evidence Lease 关闭时，大型 review 继续使用有界 manifest 与旧 diff
 
 ## 后台任务
 
+后台任务要求宿主通过 `ps` 提供 POSIX 进程组和启动时间。缺少这项能力的环境（包括当前 Windows 实现）会在发送提示词前拒绝后台任务。若无法确认旧任务的进程身份，插件会提示人工恢复，不会只凭 PID 终止进程。
+
+应用补丁中断后，会话启动时只核对结果，不自动重放。确认尚未发给 Git 且原文件未变时恢复为待确认；确认已发给 Git 且全部目标文件符合预期时标为已应用。其他情况保留现场，见[恢复规则](docs/invariants.md#phase-4-recovery)。
+
 通过相应 Skill/MCP tool 请求后台执行。后台 worker 消费 Claude 的 `stream-json` 事件，并报告 investigating、editing、verifying、retrying 和 finalizing 等阶段。`claude_jobs_list` 默认只返回有界的工作区历史；global 和 filters 必须显式请求。status、result、cancel、apply、discard 都必须提供 job ID，不再存在隐式 latest。等待由客户端有界轮询 `claude_job_status`，server 不持有长轮询。会话开始时会校正失效记录；会话结束时会清理过期的已完成记录，但绝不会终止仍在运行的任务。
 
 MCP 无法启动时，`claude-companion-admin` 只允许 doctor/probe、review-gate 控制、job list/reconcile/cancel、artifact inspect/安全 discard；不能启动 review/task，也不能 apply artifact。`partial_apply` 永远需要人工恢复，不能自动 discard。
 
-终态 phase 与状态保持一致：`done`、`failed`、`cancelled`、`timed_out`。Claude 的 `error_max_turns` 等原始错误 subtype 会被保留并映射为稳定错误类型、恢复建议和可用的 resume session。Resume 始终需要显式触发；当后台 resume 能关联到历史任务时，status/result JSON 会显示 `parent_job_id` 和 `cumulative_chain_cost_usd`，插件不会自动 resume 或重试。旧版任务只在读取时归一，并标记为 `legacy-partial`，不会回写历史文件。
+待应用补丁和可续跑检查点不占普通历史记录配额。写入成果由 SessionStart 按独立 TTL 清理。子任务结束或生成检查点后，状态校正会把父任务标为 `resumed`，请通过 `resumed_by_job_id` 查看子任务结果。取消请求中断 10 秒后，如果仍无法确认进程退出，插件将保留记录并提示人工恢复，不会对旧 PID 再次发送终止信号。
+
+Claude 的 `error_max_turns` 等原始错误 subtype 会被保留并映射为稳定错误类型、恢复建议和可用的 resume session。Resume 始终需要显式触发；当后台 resume 能关联到历史任务时，status/result JSON 会显示 `parent_job_id` 和 `cumulative_chain_cost_usd`，插件不会自动 resume 或重试。旧版任务只在读取时归一，并标记为 `legacy-partial`，不会回写历史文件。
 
 ## 平台支持
 
@@ -194,7 +231,7 @@ MCP 无法启动时，`claude-companion-admin` 只允许 doctor/probe、review-g
 
 | 平台 | 状态 | 说明 |
 | --- | --- | --- |
-| macOS | Claude 2.1.208 写入已验证 | Seatbelt + compatibility manifest；其他版本 fail closed |
+| macOS | Claude 2.1.208（旧模式）；2.1.346（仅 files-v1） | 必须精确匹配二进制与策略 |
 | Linux | read/review 为 CI 目标；write 默认不可用 | write 需要 bwrap+socat 及验证后的 manifest 条目 |
 | Windows | read/review 语法 CI；write 不支持 | 初版不承诺 native write sandbox |
 
@@ -202,13 +239,35 @@ CI 的行为覆盖当前验证 macOS 和 Linux。真实 Claude 调用仍依赖�
 
 ## 验证
 
-运行自包含发布检查：
+先安装锁定的开发依赖，再运行发布检查：
 
 ```sh
+npm ci
 npm run check
 ```
 
-它会检查 JavaScript 语法、元数据一致性、九个技能入口和完整 Node 测试套件。`node scripts/check.mjs --syntax-only` 只检查元数据和语法。
+它会检查 JavaScript 语法、元数据一致性、九个技能入口、已提交 MCP bundle 的可复现性、每个被打包 npm 依赖的完整许可证文本和完整 Node 测试套件。生成的运行时许可清单位于 `mcp/dist/THIRD_PARTY_LICENSES.txt`。修改 `mcp/source/server.mjs` 后运行 `npm run build:mcp`。`node scripts/check.mjs --syntax-only` 会检查元数据、bundle 和语法，但不运行行为测试。
+
+可单独运行 `npm run check:reliability` 检查[可靠性回归](docs/invariants.md)。常规测试还会解包 npm 产物，用模拟 CLI 验证后台任务。[目标架构](docs/architecture.md)不代表当前版本已提供这些保证。
+
+在 macOS 上，可用 `node test/verify-sandbox-qualification.mjs --startup-check`
+检查指定的 Claude Code 2.1.346 构建。首次启动只允许预期的空目录变化，二次初始化
+必须稳定。这个模式不发送用户任务，使用模拟结果验证补丁和丢弃流程，
+因此 `accepted: false` 符合预期。真实认证使用同一基线，之后受保护区域的任何
+变化都会导致失败。两种模式都不会更新兼容清单。
+
+`node test/verify-sandbox-qualification.mjs --permission-check` 用本机回环服务模拟模型响应，
+由实际签名的 Claude CLI 判定权限。预期原生 Read 和 Write 能操作隔离副本，
+不能读写临时源目录、产物目录和状态目录里的测试文件，Write 也不能写入副本的
+`.git`。预期 Bash 在执行 `node probe.mjs` 前拒绝请求。这只能验证工具权限，
+不能证明运行中的命令受系统沙箱约束。即使对照测试通过，也会报告
+`accepted: false`，不会放行正式写入。
+
+`files-v1` 仅开放 Read、Write，不开放命令执行、MCP 工具或会话续跑。
+它要求单独验证可执行文件和工具契约。运行
+`node test/verify-sandbox-qualification.mjs --files-check` 可进行本地回放。
+见[文件模式验收记录与限制](docs/file-write-qualification.md)。该模式仅向清单中精确匹配的
+macOS 2.1.346 二进制开放，不支持 Task Execution Lease。二进制变化后须重新认证。
 
 ## 故障排查
 
@@ -218,6 +277,9 @@ npm run check
 - **任务似乎卡住：** 运行 `/claude-status <id> --wait --timeout-ms ...`。SessionStart 校正也会标记死亡、失效或超时任务。
 - **review 没有包含 diff：** 大型变更会提供改动文件清单，而不是直接注入过大 diff；Claude 可以使用只读工具检查文件。
 - **更新后 skill 没有变化：** 重新安装插件并重启 Codex；marketplace cache 使用 manifest 版本作为 key。
+- **2026 host 门禁失败：** server 已支持 2026，但已安装的 Codex host 仍选择旧 MCP
+  client。保留 `mcp_2026_07_28 = true`，在新 Codex 构建可用后升级并重跑
+  `npm run verify:mcp-hosts`；门禁通过前不要移除 server 的旧协议兼容。
 
 ## 卸载
 

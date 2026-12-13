@@ -2,7 +2,7 @@ import { readClaudeJobResult, REVIEW_DIFF_ADAPTER, runClaude, startClaudeJob } f
 import { loadRuntimeConfig } from "./config.mjs";
 import { collectReviewContext, findWorkspaceRoot } from "./git.mjs";
 import { reconcileJob } from "./job-lifecycle.mjs";
-import { terminateProcessTree } from "./process.mjs";
+import { stopDetached } from "./process-supervisor.mjs";
 import { readJob, STATE_ROOT, transitionJob, withWorkspaceLock } from "./state.mjs";
 import { renderPrompt, schemaPath } from "./prompts.mjs";
 import { collectPlanReviewTarget } from "./plan-review-target.mjs";
@@ -10,11 +10,12 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
 import { createIsolatedWriteWorkspace, removeIsolatedWriteWorkspace, verifyIsolatedWriteWorkspaceForResume, WRITE_WORKSPACE_ROOT } from "./write-workspace.mjs";
-import { createWriteSandboxSettings, verifyWriteSandboxSettings, writeSandboxPreflight } from "./sandbox-policy.mjs";
+import { createWriteSandboxSettings, verifyWriteSandboxSettings, writeSandboxPreflight, WriteCapabilityUnavailableError } from "./sandbox-policy.mjs";
+import { FILE_MODE, FILE_CAPABILITY } from "./file-write.mjs";
 import { applyWriteArtifact, discardWriteArtifact } from "./patch-artifact.mjs";
 import { cleanupReviewEvidenceRuntime, prepareReviewEvidenceRuntime } from "./review-evidence-runtime.mjs";
 import { assertTaskResumeEligible, createTaskExecutionLease, linkTaskResumeChild, projectTaskExecutionState } from "./task-execution-lease.mjs";
-import { cleanupTaskExecutionRuntime, prepareTaskExecutionRuntime } from "./task-execution-runtime.mjs";
+import { prepareTaskExecutionRuntime } from "./task-execution-runtime.mjs";
 
 const ACTIVE = new Set(["starting", "running", "queued"]);
 
@@ -66,6 +67,11 @@ export async function startIsolatedWrite(request) {
   options.write = true;
   options.backgroundTimeoutMs = runtimeConfig.jobs.backgroundTimeoutMs;
   const preflight = await writeSandboxPreflight(), workspaceId = randomUUID();
+  const filesOnly = preflight.writeMode === FILE_MODE;
+  if (filesOnly && (options.taskExecutionLeaseEnabled || options.resume || options.continue)) {
+    throw new WriteCapabilityUnavailableError("File-only writes require a fresh task without a task execution lease");
+  }
+  const capability = filesOnly ? FILE_CAPABILITY : "isolated-write";
   let isolated, settingsPath;
   try {
     isolated = await createIsolatedWriteWorkspace({ sourceRoot: workspace, workspaceRoot: WRITE_WORKSPACE_ROOT, workspaceId });
@@ -73,9 +79,9 @@ export async function startIsolatedWrite(request) {
     settingsPath = join(WRITE_WORKSPACE_ROOT, `${workspaceId}.settings.json`);
     const sandbox = await createWriteSandboxSettings({ settingsPath, sourceRoot: isolated.sourceRoot, isolatedRoot: isolated.isolatedRoot, artifactRoot: isolated.artifactRoot, stateRoot: STATE_ROOT });
     settingsPath = sandbox.settingsPath;
-    const rendered = await renderPrompt("task-wrapper", { USER_TASK: `${request.task}${budgetGuidance}`, PERMISSION_MODE: "isolated write-capable (acceptEdits); never access the source workspace", TASK_EXECUTION_GUIDANCE: taskExecutionGuidance(options) });
-    options.disclosure = { destination: "Claude Code", context: request.context ?? "summary", source: request.transport ?? "service", bytes: Buffer.byteLength(request.task), mode: "isolated-write", repository_access: "isolated-clone", task_profile: options["task-profile"], requested_model: options.model, effort: options.effort };
-    const metadata = { operation: "task", transport: request.transport ?? null, capability: "isolated-write", sourceRoot: isolated.sourceRoot, isolatedRoot: isolated.isolatedRoot, artifactRoot: isolated.artifactRoot, workspaceBackend: isolated.backend, sourceHead: isolated.sourceHead, sourceStatus: isolated.sourceStatus, baselineCommit: isolated.baselineCommit, baselineFingerprint: isolated.baselineFingerprint, baselineRecords: isolated.baselineRecords, settingsPath, sandboxRequired: true, sandboxVerified: false, sandboxPolicyHash: sandbox.policyHash, sandboxPolicyVersion: sandbox.policyVersion, claudeVersion: preflight.claudeVersion, claudeExecutableSha256: preflight.executableSha256, artifactStatus: "running" };
+    const rendered = await renderPrompt("task-wrapper", { USER_TASK: `${request.task}${budgetGuidance}`, PERMISSION_MODE: filesOnly ? "isolated file-only task: use Read and Write only inside the clone; no shell, commands or external tools" : "isolated write-capable (acceptEdits); never access the source workspace", TASK_EXECUTION_GUIDANCE: taskExecutionGuidance(options) });
+    options.disclosure = { destination: "Claude Code", context: request.context ?? "summary", source: request.transport ?? "service", bytes: Buffer.byteLength(request.task), mode: capability, repository_access: "isolated-clone", task_profile: options["task-profile"], requested_model: options.model, effort: options.effort };
+    const metadata = { operation: "task", transport: request.transport ?? null, capability, sourceRoot: isolated.sourceRoot, isolatedRoot: isolated.isolatedRoot, artifactRoot: isolated.artifactRoot, workspaceBackend: isolated.backend, sourceHead: isolated.sourceHead, sourceStatus: isolated.sourceStatus, baselineCommit: isolated.baselineCommit, baselineFingerprint: isolated.baselineFingerprint, baselineRecords: isolated.baselineRecords, settingsPath, sandboxRequired: true, sandboxVerified: false, sandboxPolicyHash: sandbox.policyHash, sandboxPolicyVersion: sandbox.policyVersion, claudeVersion: preflight.claudeVersion, claudeExecutableSha256: preflight.executableSha256, artifactStatus: "running" };
     const outcome = await executeTaskOperation({ renderedPrompt: rendered, cwd: isolated.sourceRoot, options, jobMetadata: metadata, execution: { executionCwd: isolated.isolatedRoot, settingsPath, settingSources: "", claudeExecutable: preflight.claudeExecutable, finalizeWrite: true } });
     return outcome;
   } catch (error) {
@@ -210,6 +216,9 @@ async function rollbackTaskResumeClaim(workspace, jobId, claimId) {
 }
 
 function assertWriteResumeRuntime(parent, preflight) {
+  if (parent.capability === FILE_CAPABILITY || preflight.writeMode === FILE_MODE) {
+    throw Object.assign(new Error("File-only writes cannot resume"), { errorKind: "write_resume_invalid" });
+  }
   const checks = [
     [parent.workspaceBackend, preflight.backend, "write workspace backend"],
     [parent.sandboxPolicyHash, preflight.policyHash, "sandbox policy hash"],
@@ -319,28 +328,18 @@ export async function getJobStatus({ workspaceRoot, jobId }) {
 export async function getJobResult({ workspaceRoot, jobId }) {
   const workspace = await findWorkspaceRoot(workspaceRoot), job = await reconcileJob(await readJob(workspace, jobId));
   if (ACTIVE.has(job.status)) throw new Error(`Job ${job.id} is still ${job.status}`);
-  if (job.status === "checkpointed") return { kind: "job", job };
+  if (["checkpointed", "resuming", "resumed"].includes(job.status)) return { kind: "job", job };
   if (job.status === "cancelled") throw new Error(`Job ${job.id} was cancelled`);
   if (job.status === "timed_out") throw new Error(`Job ${job.id} exceeded its ${job.timeoutMs}ms wall-clock timeout`);
   if (job.status !== "completed") throw jobFailure(job);
   const parsed = await readClaudeJobResult(job), result = { ...parsed, evidenceLease: job.evidenceLease, evidenceLeaseExhausted: job.evidenceLeaseExhausted, costBudgetExhausted: job.costBudgetExhausted, turnLimitReached: job.turnLimitReached }, options = { json: true, "task-profile": job.taskProfile, "review-profile": job.reviewProfile, model: job.requestedModel ?? job.model, effort: job.effort, "parent-job-id": job.parentJobId, "cumulative-chain-cost-usd": job.cumulativeChainCostUsd, "max-turns": job.maxTurns, "finalize-at-turn": job.finalizeAtTurn, "max-budget-usd": job.maxBudgetUsd, "timeout-ms": job.timeoutMs };
-  return { kind: "result", result, job, options, metadata: jobMetadata(job) };
+  return { kind: "result", result, job, options: { ...options, capability: job.capability }, metadata: jobMetadata(job) };
 }
 
 export async function cancelJob({ workspaceRoot, jobId }) {
   const workspace = await findWorkspaceRoot(workspaceRoot), job = await reconcileJob(await readJob(workspace, jobId));
   if (job.status !== "running") throw new Error(`Job ${job.id} is ${job.status}, not running`);
-  const intent = await transitionJob(workspace, job.id, ["running"], current => ({ ...current, cancellationRequestedAt: new Date().toISOString() }));
-  if (!intent.changed) throw new Error(`Job ${job.id} changed state before cancellation`);
-  try { await terminateProcessTree(job.pid); }
-  catch (error) {
-    await transitionJob(workspace, job.id, ["running"], current => { const { cancellationRequestedAt, ...rest } = current; return { ...rest, cancellationError: error.message }; });
-    throw error;
-  }
-  const transition = await transitionJob(workspace, job.id, ["running"], current => ({ ...current, status: "cancelled", phase: "cancelled", cancellationMode: "hard_process_tree", finishedAt: new Date().toISOString() }));
-  if (job.reviewControlRoot) await cleanupReviewEvidenceRuntime({ controlRoot: job.reviewControlRoot });
-  if (job.taskControlRoot) await cleanupTaskExecutionRuntime({ controlRoot: job.taskControlRoot });
-  return { kind: "job", job: transition.record };
+  return { kind: "job", job: await stopDetached(job, "cancel") };
 }
 
 export function applyTaskRuntime(options, taskConfig) {

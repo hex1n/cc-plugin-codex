@@ -17,6 +17,22 @@
         "config/sandbox-enforcement-evidence.json",
         "config/write-backend-evidence.json"
       ]
+    },
+    {
+      "claudeVersion": "2.1.346",
+      "platform": "darwin",
+      "executableSha256": "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136",
+      "backend": "standalone-clone-v1",
+      "writeMode": "files-v1",
+      "fileContractHash": "8f2c4d0fba2b874ff7820a078090c11e9805afad437889ab2d02c0302074adb1",
+      "fileToolsVerified": true,
+      "enforcementVerified": false,
+      "evidence": [
+        "docs/file-write-qualification.md",
+        "test/verify-sandbox-qualification.mjs",
+        "test/sandbox-policy.test.mjs",
+        "test/mcp-server.test.mjs"
+      ]
     }
   ]
 }

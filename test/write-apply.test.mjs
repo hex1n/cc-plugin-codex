@@ -25,6 +25,12 @@ test("write artifacts apply explicitly, block overlap, confirm context drift, an
     catch (error) { await saveJob({ ...job, status: "failed", phase: "failed", error: error.message }); await discardWriteArtifact({ workspaceRoot: job.cwd, jobId: job.id }); throw error; }
   }
 
+  const readonly = await createJob({ cwd: source, profile: "task", write: false });
+  await saveJob({ ...readonly, status: "checkpointed", phase: "checkpointed", resumeEligible: true });
+  const checkpointBefore = await readJob(source, readonly.id);
+  await assert.rejects(discardWriteArtifact({ workspaceRoot: source, jobId: readonly.id }), { errorKind: "artifact_unavailable" });
+  assert.deepEqual(await readJob(source, readonly.id), checkpointBefore);
+
   const runningWorkspace = await createIsolatedWriteWorkspace({ sourceRoot: source, workspaceRoot: workspaces, workspaceId: "running" });
   const running = await createJob({ cwd: runningWorkspace.sourceRoot, profile: "task", write: true, metadata: { sourceRoot: runningWorkspace.sourceRoot, isolatedRoot: runningWorkspace.isolatedRoot, artifactRoot: runningWorkspace.artifactRoot, baselineCommit: runningWorkspace.baselineCommit, baselineRecords: runningWorkspace.baselineRecords, artifactStatus: "running" } });
   await saveJob({ ...running, status: "running", phase: "executing" });
@@ -82,12 +88,11 @@ test("write artifacts apply explicitly, block overlap, confirm context drift, an
   const loser = race[0].status === "rejected" ? raceA : raceB; await discardWriteArtifact({ workspaceRoot: loser.cwd, jobId: loser.id });
 
   const recovery = await artifact("recovery", "recovery result\n"), corrupted = { ...recovery, resultRecords: recovery.resultRecords.map(record => record.path === "agent.txt" ? { ...record, hash: "0".repeat(64) } : record) };
+  const before = await readFile(join(source, "agent.txt"), "utf8");
   await saveJob(corrupted);
-  await assert.rejects(() => applyWriteArtifact({ workspaceRoot: recovery.cwd, jobId: recovery.id }), error => error.errorKind === "partial_apply");
-  const recoveryState = await readJob(recovery.cwd, recovery.id);
-  assert.equal(recoveryState.artifactStatus, "partial_apply"); assert.equal(recoveryState.phase, "recovery_required"); assert.equal(recoveryState.recoveryRequired, true); assert.equal(recoveryState.cleanupPending, false);
-  assert.equal(await readFile(join(source, "agent.txt"), "utf8"), "recovery result\n");
-  await assert.rejects(() => discardWriteArtifact({ workspaceRoot: recovery.cwd, jobId: recovery.id }), error => error.errorKind === "manual_recovery_required");
+  await assert.rejects(() => applyWriteArtifact({ workspaceRoot: recovery.cwd, jobId: recovery.id }), error => error.errorKind === "artifact_corrupt");
+  assert.equal((await readJob(recovery.cwd, recovery.id)).artifactStatus, "awaiting_apply");
+  assert.equal(await readFile(join(source, "agent.txt"), "utf8"), before);
   assert.equal((await stat(recovery.isolatedRoot)).isDirectory(), true);
 });
 

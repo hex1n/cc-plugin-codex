@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+      - run: npm ci
       - if: runner.os != 'Windows'
         run: npm run check
       - if: runner.os == 'Windows'

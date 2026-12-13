@@ -53,12 +53,12 @@ export function isProcessRunning(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "EPERM") return true; if (error.code === "ESRCH") return false; throw error; }
 }
-export async function terminateProcessTree(pid, { graceMs = 500, killWaitMs = 2_000 } = {}) {
+export async function terminateProcessTree(pid, { graceMs = 500, killWaitMs = 2_000, groupOnly = false } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) throw new Error("A positive integer PID is required");
   if (process.platform === "win32") return requireSuccessfulTermination(await runCommand("taskkill", ["/PID", String(pid), "/T", "/F"]), "taskkill");
-  signalProcessTree(pid, "SIGTERM");
+  signalProcessTree(pid, "SIGTERM", groupOnly);
   if (await waitForExit(() => isProcessTreeRunning(pid), graceMs)) return { code: 0, signal: "SIGTERM", stdout: "", stderr: "", pid, verified: true };
-  signalProcessTree(pid, "SIGKILL");
+  signalProcessTree(pid, "SIGKILL", groupOnly);
   if (!await waitForExit(() => isProcessTreeRunning(pid), killWaitMs)) throw new Error(`Process tree ${pid} did not exit after SIGKILL`);
   return { code: 0, signal: "SIGKILL", stdout: "", stderr: "", pid, verified: true };
 }
@@ -66,13 +66,30 @@ export async function terminateProcessTree(pid, { graceMs = 500, killWaitMs = 2_
 export async function terminateDescendantTree(pid, { graceMs = 500, killWaitMs = 2_000 } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) throw new Error("A positive integer PID is required");
   if (process.platform === "win32") return requireSuccessfulTermination(await runCommand("taskkill", ["/PID", String(pid), "/T", "/F"]), "taskkill");
-  const initial = descendantPids(pid);
+  const snapshot = descendantPids(pid);
+  const initial = snapshot ?? [];
   signalPids([pid, ...initial], "SIGTERM");
-  if (await waitForExit(() => [pid, ...initial].some(isProcessRunning), graceMs)) return { code: 0, signal: "SIGTERM", stdout: "", stderr: "", pid, verified: true };
-  const remaining = [...new Set([pid, ...initial, ...descendantPids(pid)])];
+  if (await waitForExit(() => [pid, ...initial].some(isProcessRunning), graceMs)) {
+    return descendantExit(pid, "SIGTERM", snapshot !== null);
+  }
+  const second = descendantPids(pid);
+  const remaining = [...new Set([pid, ...initial, ...(second ?? [])])];
   signalPids(remaining, "SIGKILL");
   if (!await waitForExit(() => remaining.some(isProcessRunning), killWaitMs)) throw new Error(`Descendant tree ${pid} did not exit after SIGKILL`);
-  return { code: 0, signal: "SIGKILL", stdout: "", stderr: "", pid, verified: true };
+  return descendantExit(pid, "SIGKILL", snapshot !== null && second !== null);
+}
+
+function descendantExit(pid, signal, verified) {
+  return { pid, signal, verified, code: verified ? 0 : 1, stdout: "",
+    stderr: verified ? "" : "Cannot verify descendant exit: process enumeration unavailable" };
+}
+
+export function assertDescendantInspection() {
+  if (process.platform !== "win32" && descendantPids(process.pid) === null) {
+    throw Object.assign(new Error("Cannot start managed Claude task: process enumeration unavailable"), {
+      errorKind: "process_inspection_unavailable"
+    });
+  }
 }
 
 export function requireSuccessfulTermination(result, command = "process termination") {
@@ -80,9 +97,10 @@ export function requireSuccessfulTermination(result, command = "process terminat
   throw new Error(result.stderr?.trim() || `${command} exited with code ${result.code}`);
 }
 
-function signalProcessTree(pid, signal) {
+function signalProcessTree(pid, signal, groupOnly) {
   try { process.kill(-pid, signal); }
   catch (error) {
+    if (groupOnly && error.code === "ESRCH") return;
     if (error.code === "ESRCH") { try { process.kill(pid, signal); } catch (inner) { if (inner.code !== "ESRCH") throw inner; } }
     else throw error;
   }
@@ -90,15 +108,19 @@ function signalProcessTree(pid, signal) {
 
 function descendantPids(rootPid) {
   const result = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 5_000 });
-  if (result.status !== 0) return [];
+  if (result.status !== 0 || result.error) return null;
   const children = new Map();
+  let visible = false;
   for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
     const [pidValue, parentValue] = line.trim().split(/\s+/).map(Number);
-    if (!Number.isInteger(pidValue) || !Number.isInteger(parentValue)) continue;
+    if (!Number.isInteger(pidValue) || !Number.isInteger(parentValue)) return null;
+    if (pidValue === rootPid) visible = true;
     const values = children.get(parentValue) ?? [];
     values.push(pidValue);
     children.set(parentValue, values);
   }
+  if (!visible) return null;
   const descendants = [], pending = [...(children.get(rootPid) ?? [])];
   while (pending.length) {
     const current = pending.pop();
@@ -115,7 +137,7 @@ function signalPids(pids, signal) {
   }
 }
 
-function isProcessTreeRunning(pid) {
+export function isProcessTreeRunning(pid) {
   try { process.kill(-pid, 0); return true; }
   catch (error) { if (error.code === "EPERM") return true; if (error.code === "ESRCH") return isProcessRunning(pid); throw error; }
 }

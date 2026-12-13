@@ -106,7 +106,7 @@ test("review rejects structured output that violates its schema", async () => {
   await writeFile(join(cwd, "base.txt"), "base\n"); await exec("git", ["add", "base.txt"], { cwd }); await exec("git", ["commit", "--quiet", "-m", "base"], { cwd }); await writeFile(join(cwd, "base.txt"), "changed\n");
   await writeFile(fake, `#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"result",is_error:false,result:"",structured_output:{verdict:"approve"},session_id:"invalid-schema"}));\n`); await chmod(fake, 0o755);
   const result = await callMcpRaw({ ...process.env, CLAUDE_CODE_EXECUTABLE: fake }, "claude_review_changes", { workspace_root: cwd });
-  assert.equal(result.error.code, -32603); assert.match(result.error.message, /required/);
+  assert.equal(result.result.isError, true); assert.match(result.result.content[0].text, /required/);
 });
 
 test("background review status exposes prompt contract metadata", async () => {

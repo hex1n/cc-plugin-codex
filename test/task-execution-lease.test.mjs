@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 
 import { callMcp, callMcpRaw } from "./helpers/mcp-client.js";
+import { fakeTaskClaude } from "./helpers/fake-task-claude.js";
 import { linkTaskResumeChild } from "../scripts/lib/task-execution-lease.mjs";
 
 test("resume child linkage is idempotent only for the same claim and child", () => {
@@ -31,46 +32,7 @@ async function fixture({ verifiedWrite = false, behavior = "normal" } = {}) {
   await command("git", ["add", "app.mjs"], workspace);
   await command("git", ["commit", "--quiet", "-m", "base"], workspace);
   await writeFile(config, `${JSON.stringify({ task: { executionLeaseEnabled: true } })}\n`);
-  await writeFile(fake, `#!/usr/bin/env node
-import { appendFile, readFile, readdir, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
-if (process.argv[2] === "--version") { console.log("2.1.208 (Claude Code)"); process.exit(0); }
-const args = process.argv.slice(2), configIndex = args.indexOf("--mcp-config"), behavior = process.env.TEST_TASK_BEHAVIOR ?? "normal";
-let parentStatusAtInvocation = null;
-if (args.includes("--resume")) {
-  for (const name of await readdir(process.env.CLAUDE_COMPANION_STATE_ROOT, { recursive: true }).catch(() => [])) {
-    if (!name.endsWith(".json")) continue;
-    let record = null;
-    try { record = JSON.parse(await readFile(process.env.CLAUDE_COMPANION_STATE_ROOT + "/" + name, "utf8")); } catch {}
-    if (record?.status === "resuming" && record?.sessionId === "readonly-checkpoint-session") parentStatusAtInvocation = record.status;
-  }
-}
-await appendFile(process.env.TEST_CLAUDE_INVOCATIONS, JSON.stringify({ args, cwd: process.cwd(), parentStatusAtInvocation }) + "\\n");
-if (configIndex < 0) throw new Error("missing task execution MCP config");
-const config = JSON.parse(await readFile(args[configIndex + 1], "utf8"));
-const spec = config.mcpServers.task_execution;
-const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: { ...process.env, ...spec.env }, shell: false, stdio: ["pipe", "pipe", "inherit"] });
-let stdout = ""; child.stdout.setEncoding("utf8"); child.stdout.on("data", chunk => { stdout += chunk; });
-child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } } }) + "\\n");
-child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\\n");
-const resumed = args.includes("--resume");
-const write = args.includes("acceptEdits");
-if (write) await writeFile("agent-output.txt", resumed ? "complete\\n" : "partial\\n");
-if (!["no-receipt", "breaker-no-receipt"].includes(behavior)) {
-  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: resumed ? { name: "task_complete", arguments: { summary: write ? "Implementation completed" : "Auth denial verified", verification: ["Focused test passed"], remaining_gaps: [] } } : { name: "task_checkpoint", arguments: { summary: write ? "Implementation partially complete" : "Inspected the auth flow", completed_steps: [write ? "Created the initial file" : "Located the caller"], remaining_steps: [write ? "Finish and verify the file" : "Verify the denial path"], verification: ["Focused test still pending"], uncertainty: "medium" } } }) + "\\n");
-  const deadline = Date.now() + 3000;
-  while (!stdout.split(/\\r?\\n/).some(line => line.includes('"id":2')) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-}
-if (behavior === "slow") await new Promise(resolve => setTimeout(resolve, 15_000));
-child.stdin.end(); await new Promise((resolve, reject) => { child.once("close", resolve); child.once("error", reject); });
-if (behavior === "corrupt-state") await writeFile(spec.env.TASK_EXECUTION_STATE_PATH, "{broken", "utf8");
-const session = behavior === "no-session" ? {} : { session_id: "readonly-checkpoint-session" };
-process.stdout.write(JSON.stringify({ type: "system", subtype: "init", ...session, mcp_servers: [{ name: "task_execution", status: "connected" }], tools: ["Read", "Grep", "Glob", "mcp__task_execution__task_checkpoint", "mcp__task_execution__task_complete"] }) + "\\n");
-const succeeds = resumed || behavior === "success-checkpoint" || behavior === "no-receipt";
-const breaker = behavior === "cost-breaker" ? { subtype: "error_max_budget_usd", result: "budget limit" } : { subtype: "error_max_turns", result: "turn limit" };
-process.stdout.write(JSON.stringify(succeeds ? { type: "result", subtype: "success", is_error: false, result: "finished", ...session, total_cost_usd: 0.3, num_turns: 2, usage: { input_tokens: 12, output_tokens: 6 } } : { type: "result", ...breaker, is_error: true, ...session, total_cost_usd: 0.4, num_turns: 4, usage: { input_tokens: 20, output_tokens: 8 } }) + "\\n");
-process.exit(succeeds ? 0 : 1);
-`);
+  await writeFile(fake, fakeTaskClaude);
   await chmod(fake, 0o755);
   let serverPath = resolve("mcp/server.mjs");
   if (verifiedWrite) {
@@ -79,7 +41,7 @@ process.exit(succeeds ? 0 : 1);
     const manifestPath = join(pluginRoot, "config", "sandbox-compatibility.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     const executableSha256 = createHash("sha256").update(await readFile(fake)).digest("hex");
-    manifest.entries = manifest.entries.map(entry => ({ ...entry, executableSha256 }));
+    manifest.entries = manifest.entries.filter(entry => entry.claudeVersion === "2.1.208").map(entry => ({ ...entry, executableSha256 }));
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     serverPath = join(pluginRoot, "mcp", "server.mjs");
   }
@@ -296,7 +258,8 @@ test("readonly task resumes one checkpoint explicitly and completes the linked c
 
   const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true });
   const duplicate = await callMcpRaw(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true });
-  assert.equal(duplicate.error.data.error_kind, "task_checkpoint_not_resumable");
+  assert.equal(duplicate.result.isError, true);
+  assert.equal(duplicate.result.structuredContent.error_kind, "task_checkpoint_not_resumable");
   const completed = await terminalStatus(fx, resumed.id);
   assert.equal(completed.status, "completed");
   assert.equal(completed.phase, "done");
@@ -311,12 +274,14 @@ test("readonly task resumes one checkpoint explicitly and completes the linked c
   const parent = await callMcp(fx.env, "claude_job_status", { workspace_root: fx.workspace, job_id: started.id });
   assert.equal(parent.resume_eligible, false);
   assert.equal(parent.resumed_by_job_id, resumed.id);
+  assert.equal(parent.status, "resumed");
 
   const parentPath = await rawJobPath(fx, started.id);
   const persistedParent = JSON.parse(await readFile(parentPath, "utf8"));
-  await writeFile(parentPath, JSON.stringify({ ...persistedParent, resumedByJobId: null, resumeClaimId: "interrupted-link", resumeClaimedAt: new Date(0).toISOString() }));
+  await writeFile(parentPath, JSON.stringify({ ...persistedParent, status: "resuming", phase: "resuming", resumedByJobId: null, resumeClaimId: "interrupted-link", resumeClaimedAt: new Date(0).toISOString() }));
   const relinked = await callMcp(fx.env, "claude_job_status", { workspace_root: fx.workspace, job_id: started.id });
   assert.equal(relinked.resumed_by_job_id, resumed.id);
+  assert.equal(relinked.status, "resumed");
   assert.equal(relinked.resume_eligible, false);
 });
 
@@ -329,7 +294,8 @@ test("isolated write checkpoint cannot apply and resumes in the same sandbox", {
   await assert.rejects(() => stat(join(fx.workspace, "agent-output.txt")), error => error.code === "ENOENT");
 
   const applyBlocked = await callMcpRaw(fx.env, "claude_write_task_apply", { workspace_root: fx.workspace, job_id: started.id }, fx.serverPath);
-  assert.equal(applyBlocked.error.data.error_kind, "artifact_unavailable");
+  assert.equal(applyBlocked.result.isError, true);
+  assert.equal(applyBlocked.result.structuredContent.error_kind, "artifact_unavailable");
 
   const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true }, fx.serverPath);
   const completed = await terminalStatus(fx, resumed.id);
@@ -355,7 +321,8 @@ test("isolated write resume fails closed after source drift and can be discarded
   await writeFile(join(fx.workspace, "app.mjs"), "export const value = 2;\n");
 
   const blocked = await callMcpRaw(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true }, fx.serverPath);
-  assert.equal(blocked.error.data.error_kind, "write_resume_invalid");
+  assert.equal(blocked.result.isError, true);
+  assert.equal(blocked.result.structuredContent.error_kind, "write_resume_invalid");
   assert.equal((await readFile(fx.invocations, "utf8")).trim().split("\n").length, 1);
   const discarded = await callMcp(fx.env, "claude_write_task_discard", { workspace_root: fx.workspace, job_id: started.id }, fx.serverPath);
   assert.equal(discarded.artifact_status, "discarded");

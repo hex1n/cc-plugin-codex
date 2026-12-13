@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rmdir, unlink, writeFile } from "node:fs/promises";
+import { isProcessRunning } from "./process.mjs";
+import { createLifecyclePort } from "./lifecycle-port.mjs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 const PLUGIN_DATA = process.env.PLUGIN_DATA ?? process.env.CLAUDE_PLUGIN_DATA;
@@ -20,11 +22,38 @@ export async function createJob({ cwd, profile, resumeSessionId = null, promptMe
 export async function saveJob(record) {
   await mkdir(directoryFor(record.cwd), { recursive: true });
   const target = pathFor(record.cwd, record.id), temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  const payload = JSON.stringify(record, null, 2) + "\n";
+  if (record.applyIntent || record.stopIntent || record.cleanupPending) {
+    const handle = await open(temporary, "wx", 0o600);
+    try { await handle.writeFile(payload); await handle.sync(); }
+    finally { await handle.close(); }
+  } else await writeFile(temporary, payload, { mode: 0o600 });
   await rename(temporary, target);
   return record;
 }
 export async function readJob(cwd, id) { return normalizeJob(JSON.parse(await readFile(pathFor(cwd, id), "utf8"))); }
+
+// Opt-in contract for isolated lifecycle clients. Existing workers retain
+// their current JSON schema until process and artifact handoff are covered.
+export function jsonLifecyclePort() {
+  const read = async (cwd, id) => JSON.parse(await readFile(pathFor(cwd, id), "utf8"));
+  return createLifecyclePort({
+    async insert(record) {
+      await mkdir(directoryFor(record.cwd), { recursive: true });
+      await writeFile(pathFor(record.cwd, record.id), JSON.stringify(record), { mode: 0o600, flag: "wx" });
+    },
+    read,
+    async mutate(cwd, id, decide) {
+      const path = pathFor(cwd, id) + ".lock";
+      const owner = await acquireLock(path);
+      try {
+        const outcome = decide(await read(cwd, id));
+        if (outcome.applied) await saveJob(outcome.record);
+        return outcome;
+      } finally { await releaseLock(path, owner); }
+    }
+  });
+}
 export async function transitionJob(cwd, id, allowedStatuses, update) {
   const lock = `${pathFor(cwd, id)}.lock`;
   const lockToken = await acquireLock(lock);
@@ -40,9 +69,9 @@ export async function transitionJob(cwd, id, allowedStatuses, update) {
 export async function withWorkspaceLock(cwd, operation) {
   const path = join(directoryFor(cwd), ".apply.lock");
   await mkdir(directoryFor(cwd), { recursive: true });
-  const token = await acquireWorkspaceLock(path);
+  const token = await acquireLock(path, 10_000);
   try { return await operation(); }
-  finally { await releaseWorkspaceLock(path, token); }
+  finally { await releaseLock(path, token); }
 }
 export async function writeJobRequest(job, request) { await writeFile(jobArtifacts(job.cwd, job.id).requestPath, `${JSON.stringify(request)}\n`, { encoding: "utf8", mode: 0o600 }); }
 export async function takeJobRequest(job) { const path = jobArtifacts(job.cwd, job.id).requestPath, value = JSON.parse(await readFile(path, "utf8")); await unlink(path); return value; }
@@ -94,37 +123,50 @@ function normalizeJob(job) {
   return { recordVersion, metadataCompleteness: recordVersion >= 3 ? "complete" : "legacy-partial", purpose: job.purpose ?? (job.cwd?.includes("cc-plugin-codex-e2e") ? "e2e" : "user"), namespace: job.namespace ?? null, operation: null, reviewKind: null, subjectKind: null, subjectLabel: null, subjectFingerprint: null, transport: null, capability: null, evidenceLeaseEnabled: false, evidenceLease: null, evidenceLeaseExhausted: false, taskExecutionLeaseEnabled: false, taskExecutionLease: null, taskCheckpoint: null, taskCompletion: null, checkpointReason: null, resumeEligible: false, resumedByJobId: null, checkpointedAt: null, taskControlRoot: null, costBudgetExhausted: false, turnLimitReached: false, reviewControlRoot: null, claudePid: null, ...job, requestedModel: job.requestedModel ?? job.model ?? null, effectiveModels: job.effectiveModels ?? (job.modelUsage && typeof job.modelUsage === "object" ? Object.keys(job.modelUsage) : null), phase: job.phase ?? terminalPhase ?? null };
 }
 
-async function acquireLock(path) {
-  const deadline = Date.now() + 5_000, token = randomUUID();
-  while (true) {
-    try { const handle = await open(path, "wx", 0o600); await handle.writeFile(token); await handle.close(); return token; }
-    catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      const info = await stat(path).catch(() => null);
-      if (info && Date.now() - info.mtimeMs > 30_000) await unlink(path).catch(() => {});
-      if (Date.now() >= deadline) throw new Error("Timed out acquiring job state lock");
-      await new Promise(resolve => setTimeout(resolve, 10));
+async function acquireLock(path, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  const owner = process.pid + "-" + randomUUID();
+  const pending = path + "." + owner;
+  // Publish a non-empty directory in one rename. A contender cannot replace
+  // a non-empty directory, even before it has read the owner's identity.
+  await mkdir(pending, { mode: 0o700 });
+  try {
+    await mkdir(join(pending, owner), { mode: 0o700 });
+    while (true) {
+      try {
+        await rename(pending, path);
+        return owner;
+      } catch (error) {
+        if (!["ENOTEMPTY", "EEXIST", "EPERM", "EACCES"].includes(error.code)) throw error;
+      }
+      const entries = await readdir(path).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return [];
+      });
+      if (entries.length === 1 && /^[1-9]\d*-[a-f0-9-]{36}$/.test(entries[0])) {
+        const pid = Number(entries[0].split("-")[0]);
+        if (!isProcessRunning(pid)) await releaseLock(path, entries[0]);
+      } else if (!entries.length) {
+        await removeEmptyDirectory(path);
+      }
+      if (Date.now() >= deadline) throw new Error("Timed out acquiring state lock");
+      await new Promise(resolve => setTimeout(resolve, 15));
     }
+  } catch (error) {
+    await releaseLock(pending, owner);
+    throw error;
   }
 }
 
-async function releaseLock(path, token) {
-  const owner = await readFile(path, "utf8").catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
-  if (owner === token) await unlink(path).catch(error => { if (error.code !== "ENOENT") throw error; });
+async function removeEmptyDirectory(path) {
+  await rmdir(path).catch(error => {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  });
 }
 
-async function acquireWorkspaceLock(path) {
-  const deadline = Date.now() + 10_000, token = randomUUID();
-  while (true) {
-    try { const handle = await open(path, "wx", 0o600); await handle.writeFile(JSON.stringify({ token, pid: process.pid })); await handle.close(); return token; }
-    catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      const owner = await readFile(path, "utf8").then(JSON.parse).catch(() => null);
-      if (!owner?.pid || !processRunning(owner.pid)) await unlink(path).catch(() => {});
-      else if (Date.now() >= deadline) throw new Error("Timed out acquiring workspace apply lock");
-      else await new Promise(resolve => setTimeout(resolve, 20));
-    }
-  }
+async function releaseLock(path, owner) {
+  // A delayed reaper can only remove the observed token. If a successor
+  // already owns the path, its token prevents removal of the directory.
+  await removeEmptyDirectory(join(path, owner));
+  await removeEmptyDirectory(path);
 }
-async function releaseWorkspaceLock(path, token) { const owner = await readFile(path, "utf8").then(JSON.parse).catch(() => null); if (owner?.token === token) await unlink(path).catch(error => { if (error.code !== "ENOENT") throw error; }); }
-function processRunning(pid) { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } }

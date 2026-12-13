@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -23,6 +25,21 @@ async function fixture() {
   return { cwd, nested, env: { ...process.env, CLAUDE_CODE_EXECUTABLE: fake, CLAUDE_COMPANION_STATE_ROOT: state } };
 }
 
+test("unpacked SDK 2 plugin runs detached jobs without a source checkout or node_modules", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-packed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const exec = promisify(execFile);
+  const { stdout } = await exec("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", dir]);
+  const [archive] = JSON.parse(stdout);
+  await exec("tar", ["-xzf", join(dir, archive.filename), "-C", dir]);
+  const server = join(dir, "package", "mcp", "server.mjs");
+  const fx = await fixture();
+  const call = (name, args) => callMcp(fx.env, name, { workspace_root: fx.cwd, ...args }, server);
+  const { id } = await call("claude_task_readonly", { task: "packed", background: true });
+  await poll(() => call("claude_job_status", { job_id: id }), job => job.status === "completed", 10000);
+  assert.equal((await call("claude_job_result", { job_id: id })).result, "done:packed");
+});
+
 test("detached MCP jobs expose status, safe metadata, and explicit results", async () => {
   const fx = await fixture();
   const launched = await callMcp(fx.env, "claude_task_readonly", { workspace_root: fx.nested, task: "hello", model: "fable", background: true });
@@ -42,7 +59,7 @@ test("a running detached MCP job can be cancelled by explicit id", async () => {
   assert.equal(cancelled.status, "cancelled"); assert.equal(cancelled.phase, "cancelled");
   const status = await callMcp(fx.env, "claude_job_status", { workspace_root: fx.cwd, job_id: launched.id }); assert.equal(status.status, "cancelled");
   const result = await callMcpRaw(fx.env, "claude_job_result", { workspace_root: fx.cwd, job_id: launched.id });
-  assert.equal(result.error.code, -32603); assert.match(result.error.message, /cancelled/);
+  assert.equal(result.result.isError, true); assert.match(result.result.content[0].text, /cancelled/);
 });
 
 test("explicit MCP resume links background jobs and cumulative chain cost", async () => {

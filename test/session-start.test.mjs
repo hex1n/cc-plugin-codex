@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
+import { workerIdentity } from "../scripts/lib/process-supervisor.mjs";
 
 const hook = resolve("hooks/session-start.mjs");
 
@@ -35,7 +36,7 @@ test("SessionStart reconciles dead, overdue, and abandoned workspace jobs", asyn
   const fx = await fixture();
   const sleeper = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" }); sleeper.unref();
   await put(fx, { id: "dead", status: "running", pid: 2_147_483_647, deadlineAt: new Date(Date.now() + 60_000).toISOString() });
-  await put(fx, { id: "overdue", status: "running", pid: sleeper.pid, timeoutMs: 100, deadlineAt: new Date(Date.now() - 1_000).toISOString() });
+  await put(fx, { id: "overdue", status: "running", pid: sleeper.pid, workerIdentity: workerIdentity(sleeper.pid), timeoutMs: 100, deadlineAt: new Date(Date.now() - 1_000).toISOString() });
   await put(fx, { id: "abandoned", status: "starting", pid: null });
   const isolated = join(fx.directory, "expired-workspace"), settingsPath = join(fx.directory, "expired.settings.json"); await mkdir(isolated); await writeFile(settingsPath, "{}\n"); await writeFile(join(fx.directory, "expired.patch"), "patch\n");
   await put(fx, { id: "expired", status: "completed", phase: "awaiting_apply", finishedAt: new Date(Date.now() - 5_000).toISOString(), pid: null, write: true, artifactStatus: "awaiting_apply", isolatedRoot: isolated, settingsPath });

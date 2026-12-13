@@ -68,13 +68,14 @@ test("admin review-gate controls remain available without MCP", async () => {
   assert.equal(disabled.review_gate.enabled, false);
 });
 
-test("admin MCP probe performs only initialize and tool discovery", async () => {
+test("admin MCP probe verifies MCP 2026 discovery and tool metadata", async () => {
   const root = await mkdtemp(join(tmpdir(), "claude-admin-probe-"));
   const env = { ...process.env, CLAUDE_COMPANION_MCP_CONFIG: join(root, "missing.mcp.json"), CLAUDE_COMPANION_MCP_SERVER: resolve("mcp/server.mjs") };
   const result = await run(["mcp", "probe", "--json"], env);
   assert.equal(result.code, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
   assert.equal(payload.probe.ok, true);
+  assert.equal(payload.probe.protocol_version, "2026-07-28");
   assert.equal(payload.probe.tool_count, 13);
   for (const name of ["claude_adversarial_review", "claude_jobs_list", "claude_doctor"]) assert(payload.probe.tools.includes(name));
 });
