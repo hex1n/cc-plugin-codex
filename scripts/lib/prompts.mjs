@@ -16,4 +16,22 @@ export async function renderPrompt(name, variables) {
   return { name, version, hash: createHash("sha256").update(template).digest("hex"), text };
 }
 
+export function delegationBrief({ objective, scope, constraints, acceptance }) {
+  // Canonical order for resume checks. Keep user text inside one JSON line.
+  const json = JSON.stringify({ objective, scope, constraints, acceptance });
+  return {
+    text: json.replace(/[<>&]|\{(?=\{)/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")),
+    digest: createHash("sha256").update(json).digest("hex"),
+  };
+}
+
+export async function withDelegation(rendered, capability, brief) {
+  const boundary = await renderPrompt("delegation", {
+    CAPABILITY: capability,
+    BRIEF: brief?.text ?? "Use the assignment below within these limits.",
+  });
+  const hash = createHash("sha256").update(boundary.hash).update(rendered.hash).digest("hex");
+  return { ...rendered, hash, text: boundary.text + "\n" + rendered.text };
+}
+
 export function schemaPath(name) { return pluginPath("schemas", `${name}.schema.json`); }

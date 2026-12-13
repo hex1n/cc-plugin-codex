@@ -118,6 +118,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_err
     CLAUDE_COMPANION_REVIEW_EVIDENCE_LEASE: "on",
   }, "claude_review_changes", {
     workspace_root: workspace,
+    delegation: { objective: "Review", scope: "diff", constraints: "Inspect leased evidence only", acceptance: "Cite locations" },
     review_profile: "standard",
     model: "claude-fable-5",
     effort: "high",
@@ -130,6 +131,7 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_err
   const invocation = JSON.parse(await readFile(capture, "utf8"));
   assert.equal(invocation.lease.serverPpid, invocation.fakePid);
   assert.notEqual(invocation.cwd, await realpath(workspace));
+  assert.match(invocation.prompt, /Inspect leased evidence only/);
   assert.doesNotMatch(invocation.prompt, /role = 'admin'|diff --git/);
   assert.equal(invocation.args.filter(value => value === "--mcp-config").length, 1);
   await assert.rejects(() => stat(invocation.cwd), error => error.code === "ENOENT");

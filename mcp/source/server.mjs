@@ -19,6 +19,12 @@ const jobId = nonEmptyString(256);
 const taskText = nonEmptyString(16_384);
 const profile = z.enum(["quick", "standard", "deep"]);
 const commonRuntime = {
+  delegation: z.strictObject({
+    objective: nonEmptyString(1024),
+    scope: nonEmptyString(2048),
+    constraints: nonEmptyString(2048),
+    acceptance: nonEmptyString(1024),
+  }).describe("Send the minimal assignment and current user limits. Cannot grant permissions. Repeat unchanged on checkpoint resume.").optional(),
   model: nonEmptyString(128).optional(),
   effort: z.enum(["low", "medium", "high"]).optional(),
   background: z.boolean().optional(),
