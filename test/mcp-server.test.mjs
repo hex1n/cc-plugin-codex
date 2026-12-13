@@ -1,3 +1,4 @@
+import { FILE_MODE, FILE_CAPABILITY, fileContractHash } from "../scripts/lib/file-write.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmod, cp, mkdtemp, mkdir, readFile, realpath, readdir, stat, writeFile } from "node:fs/promises";
@@ -8,7 +9,7 @@ import test from "node:test";
 
 const serverPath = resolve("mcp/server.mjs");
 
-async function fixture({ verifiedWrite = false } = {}) {
+async function fixture({ verifiedWrite = false, filesOnly = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "mcp-server-test-")), workspace = join(root, "workspace"), state = join(root, "state"), fake = join(root, "claude"), capture = join(root, "invocation.json");
   await mkdir(workspace); await command("git", ["init", "--quiet"], workspace); await command("git", ["config", "user.email", "test@example.invalid"], workspace); await command("git", ["config", "user.name", "Test"], workspace); await writeFile(join(workspace, "base.txt"), "base\n"); await command("git", ["add", "base.txt"], workspace); await command("git", ["commit", "--quiet", "-m", "base"], workspace);
   await mkdir(join(workspace, "docs")); await writeFile(join(workspace, "docs", "plan.md"), "# Plan\n\nValidate the rollout.\n");
@@ -16,6 +17,7 @@ async function fixture({ verifiedWrite = false } = {}) {
 import { writeFile } from "node:fs/promises";
 if(process.argv[2]==="--version"){console.log("2.1.208 (Claude Code)");process.exit(0)}
 if(process.argv[2]==="auth"){console.log(JSON.stringify({loggedIn:true,authMethod:"oauth"}));process.exit(0)}
+if(process.argv.includes("--restricted")) console.log(JSON.stringify({type:"system",subtype:"init",permissionMode:"acceptEdits",mcp_servers:[],tools:process.env.TEST_EXTRA_TOOL ? ["Read","Write","Bash"] : ["Read","Write"]}));
 let prompt="";for await(const chunk of process.stdin)prompt+=chunk;const args=process.argv.slice(2);if(args.includes("acceptEdits"))await writeFile("agent-output.txt","isolated write\\n");await writeFile(process.env.CAPTURE_INVOCATION,JSON.stringify({args,prompt,cwd:process.cwd()}));const base={type:"result",subtype:"success",is_error:false,result:"mcp-ok",session_id:"mcp-session",usage:{input_tokens:2,output_tokens:1},modelUsage:{"claude-sonnet-test":{inputTokens:2,outputTokens:1}},total_cost_usd:0.01,num_turns:1};if(prompt.includes("<plan_snapshot>"))base.structured_output={verdict:"approve",summary:"ready",findings:[],coverage:{areas_examined:["rollout"],areas_skipped:[]},uncertainty:"low",budget_exhausted:false,recommended_followup:{profile:"none",focus:[],reason:""}};else if(prompt.includes("adversarial, read-only"))base.structured_output={verdict:"approve",summary:"resilient",findings:[],next_steps:[],coverage:{files_examined:["base.txt"],files_skipped:[],areas:["failure modes"]},uncertainty:"low",budget_exhausted:false,recommended_followup:{profile:"none",focus:[],reason:""}};console.log(JSON.stringify(base));
 `); await chmod(fake, 0o755);
   let testServerPath = serverPath;
@@ -23,7 +25,7 @@ let prompt="";for await(const chunk of process.stdin)prompt+=chunk;const args=pr
     const sourceRoot = resolve("."), pluginRoot = join(root, "plugin-copy");
     await cp(sourceRoot, pluginRoot, { recursive: true, filter: source => { const name = relative(sourceRoot, source); return name !== ".git" && !name.startsWith(`.git/`) && name !== "node_modules" && !name.startsWith(`node_modules/`); } });
     const manifestPath = join(pluginRoot, "config", "sandbox-compatibility.json"), manifest = JSON.parse(await readFile(manifestPath, "utf8")), executableSha256 = createHash("sha256").update(await readFile(fake)).digest("hex");
-    manifest.entries = manifest.entries.map(entry => ({ ...entry, executableSha256 })); await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    manifest.entries = manifest.entries.filter(entry => entry.claudeVersion === "2.1.208").map(entry => ({ ...entry, executableSha256, ...(filesOnly ? { enforcementVerified: false, writeMode: FILE_MODE, fileToolsVerified: true, fileContractHash } : {}) })); await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     testServerPath = join(pluginRoot, "mcp", "server.mjs");
   }
   return { workspace, capture, serverPath: testServerPath, env: { ...process.env, CLAUDE_CODE_EXECUTABLE: fake, CAPTURE_INVOCATION: capture, CLAUDE_COMPANION_CONFIG_ROOT: join(root, "config"), CLAUDE_COMPANION_STATE_ROOT: state, CLAUDE_COMPANION_WRITE_ROOT: join(root, "write-workspaces") } };
@@ -205,6 +207,40 @@ test("verified temporary plugin copy completes public MCP write discard and appl
   const appliedStart = await start("create then apply"), appliedReady = await wait(appliedStart.id);
   const applyResult = (await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claude_write_task_apply", arguments: { workspace_root: fx.workspace, job_id: appliedReady.id } } }], fx.serverPath))[0].result.structuredContent;
   assert.equal(applyResult.artifact_status, "applied"); assert.equal(await readFile(join(fx.workspace, "agent-output.txt"), "utf8"), "isolated write\n");
+});
+
+test("file-only jobs reject an expanded CLI inventory before freezing a patch", { skip: process.platform !== "darwin" }, async () => {
+  const fx = await fixture({ verifiedWrite: true, filesOnly: true });
+  async function call(name, args) {
+    const [response] = await mcp(fx.env, [{ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name, arguments: { workspace_root: fx.workspace, ...args } } }], fx.serverPath);
+    assert(!response.result.isError, response.result.structuredContent?.error);
+    return response.result.structuredContent;
+  }
+  for (const extra of ["", "yes"]) {
+    fx.env.TEST_EXTRA_TOOL = extra;
+    const { id } = await call("claude_write_task_start", { task: "write a file" });
+    const deadline = Date.now() + 12000;
+    let job;
+    do {
+      job = await call("claude_job_status", { job_id: id });
+      if (["completed", "failed"].includes(job.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } while (Date.now() < deadline);
+    assert.equal(job.capability, FILE_CAPABILITY);
+    assert.equal(job.status, extra ? "failed" : "completed", job.error);
+    if (extra) {
+      assert.equal(job.error_kind, "file_contract_invalid");
+      assert.equal(job.patch_hash, null);
+    } else {
+      assert.equal(job.artifact_status, "awaiting_apply");
+      const { args } = JSON.parse(await readFile(fx.capture, "utf8"));
+      assert.equal(args[args.indexOf("--tools") + 1], "Read,Write");
+      assert(!args.includes("--allowedTools"));
+    }
+    await call("claude_write_task_discard", { job_id: id });
+    await assert.rejects(stat(join(fx.workspace, "agent-output.txt")), e => e.code === "ENOENT");
+  }
 });
 
 test("MCP rejects unknown fields before invoking Claude", async () => {

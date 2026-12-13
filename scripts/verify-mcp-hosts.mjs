@@ -15,7 +15,9 @@ const candidates = [
 if (process.env.CC_PLUGIN_DESKTOP_CODEX_EXECUTABLE) {
   candidates.push({ name: "desktop-codex", executable: process.env.CC_PLUGIN_DESKTOP_CODEX_EXECUTABLE });
 } else if (process.platform === "darwin") {
-  candidates.push({ name: "desktop-codex", executable: "/Applications/ChatGPT.app/Contents/Resources/codex" });
+  const resources = "/Applications/ChatGPT.app/Contents/Resources";
+  const bundled = `${resources}/codex-cli/CodexCLI.app/Contents/MacOS/codex`;
+  candidates.push({ name: "desktop-codex", executable: await executableExists(bundled) ? bundled : `${resources}/codex` });
 }
 
 const results = [];
@@ -31,7 +33,7 @@ for (const candidate of candidates) {
   const version = await command(candidate.executable, ["--version"]);
   const features = await command(candidate.executable, ["features", "list"]);
   const featureEnabled = /^mcp_2026_07_28\s+.+\s+true\s*$/m.test(features.stdout);
-  const verification = await command(process.execPath, [verifier], {
+  const verification = await command(process.execPath, [verifier, ...(process.argv.includes("--candidate") ? ["--candidate"] : [])], {
     ...process.env,
     CC_PLUGIN_CODEX_EXECUTABLE: candidate.executable
   });
@@ -50,6 +52,10 @@ for (const candidate of candidates) {
     protocol_version: evidence?.protocol_version ?? null,
     discovery: evidence?.discovery ?? null,
     strict_gate_passed: strictGatePassed,
+    fresh_sessions: evidence?.fresh_sessions ?? null,
+    operations: evidence?.operations ?? null,
+    legacy_initialize_requests: evidence?.legacy_initialize_requests ?? null,
+    checks: evidence?.evidence ?? [],
     failure: strictGatePassed ? null : verification.code === 0
       ? `Codex host selected ${evidence?.discovery ?? "an unknown handshake"} (${evidence?.protocol_version ?? "unknown protocol"})`
       : conciseFailure(verification.stderr)
@@ -61,7 +67,7 @@ const accepted = results.length > 0 && results.every(result =>
   result.protocol_version === "2026-07-28" && result.discovery === "server/discover"
 );
 process.stdout.write(`${JSON.stringify({
-  criterion: "mcp-2026-hosts-complete",
+  criterion: process.argv.includes("--candidate") ? "mcp-2026-candidate-hosts" : "mcp-2026-hosts-complete",
   accepted,
   hosts: results
 }, null, 2)}\n`);

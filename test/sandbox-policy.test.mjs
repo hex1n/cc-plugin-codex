@@ -12,6 +12,7 @@ import {
   sandboxPolicyHash,
   writeSandboxPreflight
 } from "../scripts/lib/sandbox-policy.mjs";
+import { FILE_MODE, fileContractHash, createFileValidator } from "../scripts/lib/file-write.mjs";
 import { buildClaudeInvocation } from "../scripts/lib/claude.mjs";
 
 const verifiedExecutableSha256 = "051c7f28871b158132ac03a6140f2f2ab4046b18ecc4f7a91a2ac4d54774551e";
@@ -21,6 +22,51 @@ const compatibleManifest = {
   policyHash: sandboxPolicyHash(),
   entries: [{ claudeVersion: "2.1.208", platform: "darwin", executableSha256: verifiedExecutableSha256, backend: "standalone-clone-v1", enforcementVerified: true }]
 };
+
+test("file-only admission binds the executable, policy and separately verified tool contract", () => {
+  const entry = { ...compatibleManifest.entries[0], writeMode: FILE_MODE, fileContractHash, fileToolsVerified: true, enforcementVerified: false };
+  const evaluate = entries => evaluateSandboxCompatibility({ ...entry, prerequisites: { available: true },
+    manifest: { ...compatibleManifest, entries } });
+  assert.equal(evaluate([entry]).writeMode, FILE_MODE);
+  assert.equal(evaluate([entry, compatibleManifest.entries[0]]).available, false);
+  for (const patch of [{ fileToolsVerified: false }, { fileContractHash: "old" }, { writeMode: undefined }, { writeMode: "unknown" }]) {
+    assert.equal(evaluate([{ ...entry, ...patch }]).available, false);
+  }
+});
+
+test("shipped files-v1 grant is exclusive to the qualified Darwin binary and never permits a shell", async () => {
+  const manifest = JSON.parse(await readFile("config/sandbox-compatibility.json", "utf8"));
+  const entries = manifest.entries.filter(entry => entry.writeMode === FILE_MODE);
+  assert.equal(entries.length, 1);
+  const [entry] = entries;
+  assert.equal(entry.enforcementVerified, false);
+  const identity = { platform: "darwin", claudeVersion: "2.1.346",
+    executableSha256: "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136" };
+  const evaluate = patch => evaluateSandboxCompatibility({ manifest, prerequisites: { available: true }, ...identity, ...patch });
+  assert.equal(evaluate({}).writeMode, FILE_MODE);
+  for (const patch of [{ platform: "linux" }, { claudeVersion: "2.1.347" }, { executableSha256: "0".repeat(64) }]) {
+    assert.equal(evaluate(patch).available, false);
+  }
+  const legacy = { ...identity, backend: entry.backend, enforcementVerified: true };
+  for (const candidate of [legacy, { ...entry, enforcementVerified: true }, { ...entry, fileContractHash: "stale" }]) {
+    assert.equal(evaluate({ manifest: { ...manifest, entries: [candidate] } }).available, false);
+  }
+});
+
+test("file-only invocation rejects resume, leases and unexpected tool events", () => {
+  const options = { writeMode: FILE_MODE, write: true, stream: true, settingSources: "", settingsPath: "/synthetic" };
+  for (const patch of [{ resume: "old" }, { continueSession: true }, { taskExecution: {} }, { write: false }, { settingSources: null }]) {
+    assert.throws(() => buildClaudeInvocation("task", "test", { ...options, ...patch }), /file-only/);
+  }
+  const init = { type: "system", subtype: "init", permissionMode: "acceptEdits", tools: ["Read", "Write"], mcp_servers: [] };
+  const validator = createFileValidator();
+  assert.throws(() => validator.assertReady());
+  for (const patch of [{ tools: ["Read", "Read"] }, { mcp_servers: [{ name: "extra" }] }, { permissionMode: "auto" }]) {
+    assert.throws(() => createFileValidator().observe({ ...init, ...patch }));
+  }
+  validator.observe(init);
+  assert.throws(() => validator.observe({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash" }] } }));
+});
 
 test("sandbox compatibility fails closed on version, platform, policy, or prerequisites", () => {
   assert.deepEqual(evaluateSandboxCompatibility({ manifest: compatibleManifest, claudeVersion: "2.1.208", executableSha256: verifiedExecutableSha256, platform: "darwin", prerequisites: { available: true } }), { available: true, backend: "standalone-clone-v1", reason: null });

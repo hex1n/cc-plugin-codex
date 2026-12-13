@@ -32,6 +32,9 @@ test("registry package contains the runtime allowlist without development trees"
   const packed = await run(process.platform === "win32" ? "npm.cmd" : "npm", ["pack", "--dry-run", "--json"]);
   assert.equal(packed.code, 0, packed.stderr);
   const files = JSON.parse(packed.stdout)[0].files.map(file => file.path);
+  for (const entry of ["claude-job-worker", "job-worker-runtime", "claude-job-monitor", "review-diff", "review-evidence-mcp", "task-execution-mcp"]) {
+    assert(files.includes(`scripts/${entry}.mjs`), `missing runtime entry: ${entry}`);
+  }
   for (const required of ["mcp/server.mjs", "mcp/dist/server.mjs", "mcp/dist/THIRD_PARTY_LICENSES.txt", ".codex-plugin/plugin.json", ".mcp.json"]) assert(files.includes(required), `${required} missing from registry package`);
   for (const prefix of ["node_modules/", "test/", "mcp/source/"]) assert.equal(files.some(file => file.startsWith(prefix)), false, `${prefix} leaked into registry package`);
 });

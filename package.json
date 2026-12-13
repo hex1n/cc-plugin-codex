@@ -13,12 +13,19 @@
     "README.md",
     "README.zh-CN.md",
     "config/",
+    "docs/file-write-qualification.md",
     "hooks/",
     "mcp/server.mjs",
     "mcp/dist/",
     "prompts/",
     "schemas/",
     "scripts/claude-admin.mjs",
+    "scripts/claude-job-worker.mjs",
+    "scripts/job-worker-runtime.mjs",
+    "scripts/claude-job-monitor.mjs",
+    "scripts/review-diff.mjs",
+    "scripts/review-evidence-mcp.mjs",
+    "scripts/task-execution-mcp.mjs",
     "scripts/lib/",
     "skills/"
   ],
@@ -37,6 +44,8 @@
     "verify:mcp-2026-host": "node test/verify-installed-host-routing.mjs --require-mcp-2026",
     "verify:mcp-hosts": "node scripts/verify-mcp-hosts.mjs",
     "test": "node --test test/*.test.mjs",
+    "check:reliability": "node --test test/reliability.test.mjs test/lifecycle-reliability.test.mjs",
+    "check:sqlite": "node --test test/verify-sqlite.mjs test/verify-sqlite-migration.mjs test/verify-sqlite-lifecycle.mjs test/verify-sqlite-worker.mjs",
     "check": "node scripts/check.mjs"
   },
   "dependencies": {

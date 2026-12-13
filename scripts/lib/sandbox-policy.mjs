@@ -1,3 +1,4 @@
+import { FILE_MODE, fileContractHash } from "./file-write.mjs";
 import { createHash } from "node:crypto";
 import { access, chmod, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
@@ -55,11 +56,21 @@ export function evaluateSandboxCompatibility({ manifest, claudeVersion, executab
   if (!prerequisites?.available) return { available: false, backend: null, reason: prerequisites?.reason ?? "Sandbox prerequisites are unavailable" };
   if (manifest?.schemaVersion !== 1 || manifest?.policyVersion !== SANDBOX_POLICY_VERSION) return { available: false, backend: null, reason: "Sandbox compatibility schema or policy version is not verified" };
   if (manifest.policyHash !== sandboxPolicyHash()) return { available: false, backend: null, reason: "Sandbox policy hash is not verified" };
-  const entry = manifest.entries?.find(candidate => candidate.claudeVersion === claudeVersion && candidate.platform === platform);
+  const entries = manifest.entries?.filter(candidate => candidate.claudeVersion === claudeVersion && candidate.platform === platform);
+  if (entries?.length > 1) return { available: false, backend: null, reason: "Ambiguous write capability records" };
+  const entry = entries?.[0];
   if (!entry) return { available: false, backend: null, reason: `Claude version ${claudeVersion} on platform ${platform} is not in the sandbox compatibility manifest` };
   if (!executableSha256 || entry.executableSha256 !== executableSha256) return { available: false, backend: null, reason: "Claude executable identity is not verified" };
-  if (entry.enforcementVerified !== true) return { available: false, backend: null, reason: "Sandbox enforcement has not been verified for this version and platform" };
   if (!entry.backend) return { available: false, backend: null, reason: "Sandbox compatibility entry has no authorized write workspace backend" };
+  // Older readers require enforcementVerified=true for shell-capable writes.
+  // Never grant that bit to a file-only record, even on a partial downgrade.
+  if (entry.writeMode !== undefined || entry.fileContractHash !== undefined || entry.fileToolsVerified !== undefined || claudeVersion === "2.1.346") {
+    if (entry.enforcementVerified !== false || entry.writeMode !== FILE_MODE || entry.fileContractHash !== fileContractHash || entry.fileToolsVerified !== true) {
+      return { available: false, backend: null, reason: "File-only write contract is not verified" };
+    }
+    return { available: true, backend: entry.backend, writeMode: FILE_MODE, reason: null };
+  }
+  if (entry.enforcementVerified !== true) return { available: false, backend: null, reason: "Sandbox enforcement has not been verified for this version and platform" };
   return { available: true, backend: entry.backend, reason: null };
 }
 

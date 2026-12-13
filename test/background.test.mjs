@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -22,6 +24,21 @@ async function fixture() {
   await chmod(fake, 0o755);
   return { cwd, nested, env: { ...process.env, CLAUDE_CODE_EXECUTABLE: fake, CLAUDE_COMPANION_STATE_ROOT: state } };
 }
+
+test("unpacked SDK 2 plugin runs detached jobs without a source checkout or node_modules", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cc-packed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const exec = promisify(execFile);
+  const { stdout } = await exec("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", dir]);
+  const [archive] = JSON.parse(stdout);
+  await exec("tar", ["-xzf", join(dir, archive.filename), "-C", dir]);
+  const server = join(dir, "package", "mcp", "server.mjs");
+  const fx = await fixture();
+  const call = (name, args) => callMcp(fx.env, name, { workspace_root: fx.cwd, ...args }, server);
+  const { id } = await call("claude_task_readonly", { task: "packed", background: true });
+  await poll(() => call("claude_job_status", { job_id: id }), job => job.status === "completed", 10000);
+  assert.equal((await call("claude_job_result", { job_id: id })).result, "done:packed");
+});
 
 test("detached MCP jobs expose status, safe metadata, and explicit results", async () => {
   const fx = await fixture();

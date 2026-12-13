@@ -97,6 +97,13 @@ both the `codex` CLI and, on macOS, the Codex host embedded in
 `/Applications/ChatGPT.app`. Set `CC_PLUGIN_DESKTOP_CODEX_EXECUTABLE` for a
 desktop host installed elsewhere.
 
+Before updating the user cache, run `npm run verify:mcp-hosts -- --candidate`.
+This installs an npm archive in a temporary marketplace and checks its files
+before instrumenting the temporary copy. Each real Codex host runs six fresh
+sessions against a fake Claude CLI, including result retrieval after restart,
+cancellation and isolated apply/discard. This does not verify the user cache,
+live Claude inference, or recovery of an interrupted model call.
+
 When installing from a local marketplace path, Codex snapshots that directory.
 If the development checkout currently contains `node_modules`, the snapshot can
 contain an unused copy too; this does not change the runtime dependency model.
@@ -338,7 +345,22 @@ history by default; global scope and filters must be explicit. Status, result,
 cancel, apply, and discard always require a job ID. Waiting is a bounded
 client-side loop over `claude_job_status`; the server does not hold a long poll.
 Session start reconciles stale records.
+Interrupted apply never replays a patch. A verified pre-dispatch interruption
+returns to pending; a verified full postimage after dispatch is marked applied.
+Ambiguous outcomes retain the artifact for manual recovery. See the
+[recovery matrix](docs/invariants.md#phase-4-recovery).
+
+Detached jobs require POSIX process-group and start-time inspection via
+`ps`. Hosts without it (including Windows in this implementation) reject
+detached work before sending the prompt. A live legacy worker without a
+matching identity needs manual recovery rather than a PID-only signal.
+
 Session end prunes old finished records but never terminates active work.
+Pending patches and eligible checkpoints do not count toward ordinary history
+limits. SessionStart enforces the separate write artifact TTL. Once the child
+finishes or checkpoints, reconciliation marks its parent `resumed`; follow
+`resumed_by_job_id` for the child result. After ten seconds, interrupted
+cancellation with unverified exit requires manual recovery, not another kill.
 
 When MCP cannot start, `claude-companion-admin` is limited to doctor/probe,
 review-gate control, job list/reconcile/cancel, and artifact inspect/safe
@@ -362,7 +384,7 @@ replaced with native Windows executables.
 
 | Platform | Status | Notes |
 | --- | --- | --- |
-| macOS | Write verified for Claude 2.1.208 | Seatbelt + compatibility manifest; other versions fail closed |
+| macOS | Claude 2.1.208 (legacy); 2.1.346 (files-v1 only) | Exact executable and policy identities required |
 | Linux | Read/review CI-targeted; write unavailable by default | Write needs bwrap+socat and a verified manifest entry |
 | Windows | Read/review syntax CI-targeted; write unsupported | No native write sandbox is claimed |
 
@@ -386,6 +408,33 @@ runtime notices are stored in `mcp/dist/THIRD_PARTY_LICENSES.txt`. Use
 `npm run build:mcp` after changing `mcp/source/server.mjs`.
 `node scripts/check.mjs --syntax-only` performs metadata, bundle, and syntax
 checks without running behavioral tests.
+
+Run `npm run check:reliability` for the [offline regressions](docs/invariants.md).
+The standard suite also runs a detached task with a fake CLI from an unpacked
+npm archive. The [target architecture](docs/architecture.md) is not a runtime guarantee.
+
+For the pinned macOS Claude Code 2.1.346 build, run
+`node test/verify-sandbox-qualification.mjs --startup-check` to check first-start
+directories and require a stable second initialization. This sends no user task.
+The patch and discard steps are simulated locally; `accepted: false` is expected.
+Live qualification uses the same baseline and treats any later protected change
+as a failure. Neither mode updates the compatibility manifest.
+
+Run `node test/verify-sandbox-qualification.mjs --permission-check` to replay
+fixed tool requests through the signed CLI using local loopback responses
+instead of model inference. The test expects native Read and Write to work
+inside the clone, both to be denied against synthetic source, artifact and
+state files, and Write to be denied under the clone's Git metadata. It also
+expects Bash to deny `node probe.mjs` before execution. This tests permission
+decisions, not OS enforcement of a running shell. A passing replay still
+reports `accepted: false` and never authorizes production writes.
+
+The `files-v1` mode allows Read and Write only, without shell,
+MCP tools or session resume. It requires separate binary and tool-contract
+verification. Run `node test/verify-sandbox-qualification.mjs --files-check`
+for local replay. See [file-only evidence and limits](docs/file-write-qualification.md).
+Only the pinned macOS 2.1.346 binary is admitted for this mode. Task execution
+leases are not supported. A changed binary requires a new qualification.
 
 ## Troubleshooting
 

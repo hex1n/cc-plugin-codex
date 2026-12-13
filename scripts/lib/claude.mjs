@@ -1,9 +1,11 @@
+import { FILE_MODE, fileArgs } from "./file-write.mjs";
 import { runCommand } from "./process.mjs";
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
-import { createJob, jobArtifacts, saveJob, writeJobRequest } from "./state.mjs";
+import { createJob, jobArtifacts, transitionJob, writeJobRequest } from "./state.mjs";
 import { terminateProcessTree } from "./process.mjs";
 import { spawnDetachedSilent } from "./process.mjs";
+import { workerIdentity } from "./process-supervisor.mjs";
 import { fileURLToPath } from "node:url";
 import { REVIEW_EVIDENCE_QUALIFIED_TOOLS } from "./review-evidence-contract.mjs";
 import { createReviewInitValidator, createStreamJsonParser } from "./claude-stream.mjs";
@@ -47,13 +49,17 @@ export function parseClaudeJson(stdout, { schemaPath = null } = {}) {
   }
   return parsed;
 }
-export function buildClaudeInvocation(profile, prompt, { resume, continueSession, write, model, effort, maxTurns, maxBudgetUsd, schemaPath, stream = false, settingsPath = null, settingSources = null, reviewEvidence = null, taskExecution = null, claudeExecutable = CLAUDE_CLI.executable } = {}) {
+export function buildClaudeInvocation(profile, prompt, { resume, continueSession, write, writeMode, model, effort, maxTurns, maxBudgetUsd, schemaPath, stream = false, settingsPath = null, settingSources = null, reviewEvidence = null, taskExecution = null, claudeExecutable = CLAUDE_CLI.executable } = {}) {
+  if (writeMode !== undefined && (writeMode !== FILE_MODE || profile !== "task" || !write || !stream ||
+      !settingsPath || settingSources !== "" || resume || continueSession || reviewEvidence || taskExecution || schemaPath)) {
+    throw new Error("Invalid file-only invocation");
+  }
   if (!CLAUDE_CLI.profiles[profile]) throw new Error(`Unknown Claude capability profile: ${profile}`);
   if (reviewEvidence && profile !== "review") throw new Error("Review Evidence Lease is only valid for the review profile");
   if (taskExecution && profile !== "task") throw new Error("Task Execution Lease is only valid for the task profile");
   if (reviewEvidence && taskExecution) throw new Error("Review and task execution controllers are mutually exclusive");
   if (reviewEvidence && (settingsPath || settingSources !== null)) throw new Error("Review Evidence Lease uses a fixed settings contract");
-  const profileArgs = reviewEvidence ? [
+  const profileArgs = writeMode === FILE_MODE ? fileArgs : reviewEvidence ? [
     "--setting-sources", "",
     "--disable-slash-commands",
     "--strict-mcp-config",
@@ -142,18 +148,29 @@ export async function startClaudeJob({ profile, prompt, cwd, executionCwd = cwd,
   try {
     const requested = positiveTimeout(requestedTimeoutMs, null), background = positiveTimeout(backgroundTimeoutMs ?? process.env.CLAUDE_COMPANION_BACKGROUND_TIMEOUT_MS, null);
     const timeoutMs = requested && background ? Math.min(requested, background) : requested ?? background ?? 3_600_000;
-    await writeJobRequest(job, { profile, prompt, executionCwd, resume: resume ?? null, continueSession: Boolean(continueSession), write: Boolean(write), model: model ?? null, effort: effort ?? null, maxTurns: maxTurns ?? null, maxBudgetUsd: maxBudgetUsd ?? null, schemaPath: schemaPath ?? null, settingsPath, settingSources, reviewEvidence, leaseStatePath, reviewControlRoot, taskExecution, taskStatePath, taskControlRoot, claudeExecutable, finalizeWrite, stream: true });
     const worker = fileURLToPath(new URL("../claude-job-worker.mjs", import.meta.url));
     ({ pid: workerPid } = await spawnDetachedSilent(process.execPath, [worker, cwd, job.id], { cwd, env: process.env }));
-    const running = await saveJob({ ...job, pid: workerPid, workerPid, status: "running", timeoutMs, deadlineAt: new Date(Date.now() + timeoutMs).toISOString(), startedAt: new Date().toISOString() });
+    const identity = workerIdentity(workerPid);
+    if (!identity) throw new Error("Cannot verify detached worker identity on this host");
+    await writeJobRequest(job, { profile, prompt, executionCwd, resume: resume ?? null, continueSession: Boolean(continueSession), write: Boolean(write), model: model ?? null, effort: effort ?? null, maxTurns: maxTurns ?? null, maxBudgetUsd: maxBudgetUsd ?? null, schemaPath: schemaPath ?? null, settingsPath, settingSources, reviewEvidence, leaseStatePath, reviewControlRoot, taskExecution, taskStatePath, taskControlRoot, claudeExecutable, finalizeWrite, stream: true });
+    const activation = await transitionJob(cwd, job.id, ["starting"], current => ({
+      ...current, pid: workerPid, workerPid, workerIdentity: identity, status: "running", timeoutMs,
+      deadlineAt: new Date(Date.now() + timeoutMs).toISOString(), startedAt: new Date().toISOString()
+    }));
+    if (!activation.changed) throw new Error("Job changed state before activation");
+    const running = activation.record;
     const monitor = fileURLToPath(new URL("../claude-job-monitor.mjs", import.meta.url));
     await spawnDetachedSilent(process.execPath, [monitor, cwd, job.id, String(timeoutMs)], { cwd, env: process.env });
     return running;
   } catch (error) {
-    if (workerPid) await terminateProcessTree(workerPid);
+    if (workerPid) await terminateProcessTree(workerPid, { groupOnly: true });
+    await rm(jobArtifacts(cwd, job.id).requestPath, { force: true });
     if (reviewControlRoot) await cleanupReviewEvidenceRuntime({ controlRoot: reviewControlRoot }).catch(() => {});
     if (taskControlRoot) await cleanupTaskExecutionRuntime({ controlRoot: taskControlRoot }).catch(() => {});
-    await saveJob({ ...job, pid: workerPid, workerPid, status: "failed", error: error.message, finishedAt: new Date().toISOString() });
+    await transitionJob(cwd, job.id, ["starting", "running"], current => ({
+      ...current, pid: workerPid, workerPid, status: "failed", phase: "failed",
+      error: error.message, finishedAt: new Date().toISOString()
+    }));
     throw error;
   }
 }
