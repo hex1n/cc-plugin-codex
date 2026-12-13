@@ -82,6 +82,10 @@ import { writeFile } from "node:fs/promises";
 if (process.argv[2] === "--version") { console.log("9.9.9 (Claude Code)"); process.exit(0); }
 if (process.argv[2] === "auth") { console.log(JSON.stringify({ loggedIn: true, authMethod: "fixture" })); process.exit(0); }
 let prompt = ""; for await (const chunk of process.stdin) prompt += chunk;
+if (prompt.includes("HOST_BRIEF_CHECK") && (!prompt.includes("HOST_LIMIT_SENTINEL") || !process.argv.includes("--no-session-persistence") ||
+    !prompt.includes("Capability: read-only") || process.argv.join(" ").includes("HOST_LIMIT_SENTINEL"))) {
+  throw new Error("Delegation did not reach worker stdin within the service boundary");
+}
 if (prompt.includes("HOST_CANCEL_MARKER")) { process.on("SIGTERM", () => process.exit(0)); await new Promise(resolve => setTimeout(resolve, 30000)); }
 if (process.argv.includes("acceptEdits")) await writeFile("agent-output.txt", "host-routed write\\n");
 const output = { type: "result", subtype: "success", is_error: false, result: "host-ok", session_id: "host-session", usage: { input_tokens: 2, output_tokens: 1 }, modelUsage: { "fixture-model": { inputTokens: 2, outputTokens: 1 } }, total_cost_usd: 0, num_turns: 1 };
@@ -115,7 +119,11 @@ await withSession(async call => { assert.equal((await call("claude_review_change
 await withSession(async call => { assert.equal((await call("claude_adversarial_review", { workspace_root: workspace, focus: "host routing" })).review_kind, "adversarial"); evidence.push("adversarial-review"); assert.equal((await call("claude_task_readonly", { workspace_root: workspace, task: "inspect host routing" })).result, "host-ok"); evidence.push("readonly-task"); });
 let completedId;
 await withSession(async call => {
-  const job = await call("claude_task_readonly", { workspace_root: workspace, task: "background result", background: true });
+  const assignment = candidate ? {
+    task: "background result HOST_BRIEF_CHECK",
+    delegation: { objective: "Inspect", scope: "base.txt", constraints: "HOST_LIMIT_SENTINEL", acceptance: "Report evidence" },
+  } : { task: "background result" };
+  const job = await call("claude_task_readonly", { workspace_root: workspace, ...assignment, background: true });
   completedId = job.id;
   evidence.push("background-start");
   assert.equal((await waitFor(call, completedId, "completed")).status, "completed");
@@ -124,6 +132,11 @@ await withSession(async call => {
 await withSession(async call => {
   const result = await call("claude_job_result", { workspace_root: workspace, job_id: completedId });
   assert.equal(result.result, "host-ok");
+  if (candidate) {
+    assert.match(result.disclosure.delegation_sha256, /^[a-f0-9]{64}$/);
+    assert.equal(result.resume_hint, null);
+    evidence.push("delegation-after-restart");
+  }
   evidence.push("background-result-after-restart");
 });
 await withSession(async call => { const job = await call("claude_task_readonly", { workspace_root: workspace, task: "HOST_CANCEL_MARKER", background: true }); evidence.push("cancel-start"); await waitFor(call, job.id, "running"); evidence.push("cancel-status"); assert.equal((await call("claude_job_cancel", { workspace_root: workspace, job_id: job.id })).status, "cancelled"); evidence.push("cancel"); });
@@ -160,7 +173,7 @@ async function waitFor(call, id, target) { const deadline = Date.now() + 12_000;
 function startAppServer() {
   const child = spawn(codexExecutable, ["app-server", "--stdio"], { cwd: workspace, env, shell: false, stdio: ["pipe", "pipe", "pipe"] }); let buffer = "", stderr = "", nextId = 1; const pending = new Map();
   child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8"); child.stderr.on("data", chunk => { stderr += chunk; }); child.stdout.on("data", chunk => { buffer += chunk; for (;;) { const newline = buffer.indexOf("\n"); if (newline < 0) break; const line = buffer.slice(0, newline).trim(); buffer = buffer.slice(newline + 1); if (!line) continue; const message = JSON.parse(line); if (message.id != null && pending.has(message.id)) { pending.get(message.id)(message); pending.delete(message.id); } } });
-  return { request(method, params) { const id = nextId++; child.stdin.write(`${JSON.stringify({ id, method, params })}\n`); return new Promise((resolveRequest, reject) => { const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${method}: ${stderr}`)), 15_000); pending.set(id, message => { clearTimeout(timer); message.error ? reject(new Error(`${method}: ${JSON.stringify(message.error)}`)) : resolveRequest(message.result); }); }); }, close() { child.stdin.end(); child.kill(); } };
+  return { request(method, params) { const id = nextId++; child.stdin.write(`${JSON.stringify({ id, method, params })}\n`); return new Promise((resolveRequest, reject) => { const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${params.tool ?? method} after ${evidence.join(",")}: ${stderr}`)), 15_000); pending.set(id, message => { clearTimeout(timer); message.error ? reject(new Error(`${method}: ${JSON.stringify(message.error)}`)) : resolveRequest(message.result); }); }); }, close() { child.stdin.end(); child.kill(); } };
 }
 
 async function assertTreeEqual(directory, installedRoot) { for (const path of await filesBelow(join(sourceRoot, directory))) { const relativePath = relative(sourceRoot, path); assert.equal(await readFile(path, "utf8"), await readFile(join(installedRoot, relativePath), "utf8"), `${relativePath} differs from installed cache`); } }

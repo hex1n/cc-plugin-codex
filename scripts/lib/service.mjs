@@ -3,8 +3,8 @@ import { loadRuntimeConfig } from "./config.mjs";
 import { collectReviewContext, findWorkspaceRoot } from "./git.mjs";
 import { reconcileJob } from "./job-lifecycle.mjs";
 import { stopDetached } from "./process-supervisor.mjs";
-import { readJob, STATE_ROOT, transitionJob, withWorkspaceLock } from "./state.mjs";
-import { renderPrompt, schemaPath } from "./prompts.mjs";
+import { listGlobalJobs, readJob, STATE_ROOT, transitionJob, withWorkspaceLock } from "./state.mjs";
+import { delegationBrief, renderPrompt, schemaPath, withDelegation } from "./prompts.mjs";
 import { collectPlanReviewTarget } from "./plan-review-target.mjs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -24,12 +24,30 @@ export async function runReadonlyTask(request) {
     throw Object.assign(new Error("Choose only one of resume_session_id or continue_session"), { rpcCode: -32602 });
   }
   const workspace = await findWorkspaceRoot(request.workspaceRoot), options = taskOptions(request), runtimeConfig = await loadRuntimeConfig({ cwd: workspace });
+  if (options.resume || options.continue) await checkLegacyContinuation(workspace, options);
   applyTaskRuntime(options, runtimeConfig.task);
   const budgetGuidance = normalizeTaskBudget(options);
   const rendered = await renderPrompt("task-wrapper", { USER_TASK: `${request.task}${budgetGuidance}`, PERMISSION_MODE: "read-only (plan)", TASK_EXECUTION_GUIDANCE: taskExecutionGuidance(options) });
   options.disclosure = { destination: "Claude Code", context: request.context ?? "summary", source: request.source ?? request.transport ?? "service", bytes: Buffer.byteLength(request.task), mode: "read-only", repository_access: "enabled", task_profile: options["task-profile"], requested_model: options.model, effort: options.effort };
   const metadata = { operation: "task", reviewKind: null, subjectKind: null, subjectLabel: null, subjectFingerprint: null, transport: request.transport ?? null, capability: "read-only" };
   return executeTaskOperation({ renderedPrompt: rendered, cwd: workspace, options, jobMetadata: metadata });
+}
+
+async function checkLegacyContinuation(workspace, options) {
+  // Jobs are indexed under the source, but Claude continues writes in the clone.
+  // A retained parent may outlive its child. Never return another workspace's data.
+  const jobs = options.delegation ? [] : await listGlobalJobs().catch(() => null);
+  if (!jobs || jobs.some(job => job.status === "corrupt")) {
+    throw Object.assign(new Error("Cannot verify the session history. Use a fresh task or a known checkpoint."), { errorKind: "delegation_unverified" });
+  }
+  const conflict = options.delegation || jobs.some(job => {
+    if (!job.disclosure?.delegation_sha256) return false;
+    if (options.resume) return job.sessionId === options.resume;
+    return job.taskExecutionLeaseEnabled && (job.write ? job.isolatedRoot : job.cwd) === workspace;
+  });
+  if (conflict) {
+    throw Object.assign(new Error("Legacy continuation cannot verify delegation. Use claude_task_resume for checkpoints or an explicit unrelated session ID."), { errorKind: "delegation_mismatch" });
+  }
 }
 
 export async function reviewChanges(request) {
@@ -95,6 +113,10 @@ export async function resumeTask(request) {
   const workspace = await findWorkspaceRoot(request.workspaceRoot);
   const resumed = await withWorkspaceLock(workspace, async () => {
     const parent = assertTaskResumeEligible(await reconcileJob(await readJob(workspace, request.jobId)));
+    const expected = parent.disclosure?.delegation_sha256;
+    if (expected && (!request.delegation || delegationBrief(request.delegation).digest !== expected)) {
+      throw Object.assign(new Error("Resend the original delegation unchanged or start a new task."), { errorKind: "delegation_mismatch" });
+    }
     const runtimeConfig = await loadRuntimeConfig({ cwd: workspace });
     const options = taskOptions({
       ...request,
@@ -247,14 +269,19 @@ export async function discardWriteResult(request) {
 }
 
 export async function executeOperation({ profile, renderedPrompt, cwd, options, outputSchema = null, jobMetadata = {}, execution = {} }) {
-  const prompt = typeof renderedPrompt === "string" ? renderedPrompt : renderedPrompt.text, promptMeta = typeof renderedPrompt === "string" ? null : renderedPrompt;
+  const { delegation, ...publicOptions } = options;
+  const brief = delegation && delegationBrief(delegation);
+  const promptMeta = await withDelegation(renderedPrompt, jobMetadata.capability, brief);
+  const prompt = promptMeta.text;
+  options = publicOptions;
+  if (brief) options.disclosure = { ...options.disclosure, delegation_sha256: brief.digest };
   const runtime = { resume: options.resume, continueSession: options.continue, write: options.write, model: options.model, effort: options.effort, maxTurns: options["max-turns"], finalizeAtTurn: options["finalize-at-turn"], maxBudgetUsd: options["max-budget-usd"], taskProfile: options["task-profile"], reviewProfile: options["review-profile"], timeoutMs: options["timeout-ms"], backgroundTimeoutMs: options.backgroundTimeoutMs };
   if (options.background) {
     const job = await startClaudeJob({ profile, prompt, cwd, ...runtime, ...execution, schemaPath: outputSchema, promptMeta, purpose: options.purpose ?? "user", disclosure: options.disclosure ?? null, metadata: jobMetadata });
     return { kind: "job", job, options, metadata: jobMetadata };
   }
   let result;
-  try { result = await runClaude({ profile, prompt, cwd, ...runtime, ...execution, schemaPath: outputSchema }); }
+  try { result = await runClaude({ profile, prompt, cwd, ...runtime, ...execution, delegated: Boolean(brief), schemaPath: outputSchema }); }
   catch (error) { Object.assign(error, { operation: jobMetadata.operation ?? null, reviewKind: jobMetadata.reviewKind ?? null, subjectKind: jobMetadata.subjectKind ?? null, subjectLabel: jobMetadata.subjectLabel ?? null, subjectFingerprint: jobMetadata.subjectFingerprint ?? null }); throw error; }
   return { kind: "result", result, options, metadata: jobMetadata };
 }
@@ -333,7 +360,7 @@ export async function getJobResult({ workspaceRoot, jobId }) {
   if (job.status === "timed_out") throw new Error(`Job ${job.id} exceeded its ${job.timeoutMs}ms wall-clock timeout`);
   if (job.status !== "completed") throw jobFailure(job);
   const parsed = await readClaudeJobResult(job), result = { ...parsed, evidenceLease: job.evidenceLease, evidenceLeaseExhausted: job.evidenceLeaseExhausted, costBudgetExhausted: job.costBudgetExhausted, turnLimitReached: job.turnLimitReached }, options = { json: true, "task-profile": job.taskProfile, "review-profile": job.reviewProfile, model: job.requestedModel ?? job.model, effort: job.effort, "parent-job-id": job.parentJobId, "cumulative-chain-cost-usd": job.cumulativeChainCostUsd, "max-turns": job.maxTurns, "finalize-at-turn": job.finalizeAtTurn, "max-budget-usd": job.maxBudgetUsd, "timeout-ms": job.timeoutMs };
-  return { kind: "result", result, job, options: { ...options, capability: job.capability }, metadata: jobMetadata(job) };
+  return { kind: "result", result, job, options: { ...options, capability: job.capability, disclosure: job.disclosure }, metadata: jobMetadata(job) };
 }
 
 export async function cancelJob({ workspaceRoot, jobId }) {
@@ -370,9 +397,9 @@ export function applyReviewRuntime(options, reviewConfig, { applyBase = true } =
   options["max-budget-usd"] = positiveNumber(options["max-budget-usd"] ?? profile.maxBudgetUsd, "max_budget_usd"); options["timeout-ms"] = positiveNumber(options["timeout-ms"] ?? profile.timeoutMs, "timeout_ms");
 }
 
-function taskOptions(request) { return { json: true, background: Boolean(request.background), write: false, resume: request.resumeSessionId ?? request.resume ?? null, continue: Boolean(request.continueSession), model: request.model ?? null, effort: request.effort ?? null, "task-profile": request.taskProfile ?? null, "max-turns": request.maxTurns ?? null, "finalize-at-turn": request.finalizeAtTurn ?? null, "max-budget-usd": request.maxBudgetUsd ?? null, "timeout-ms": request.timeoutMs ?? null, backgroundTimeoutMs: request.backgroundTimeoutMs, purpose: request.purpose ?? "user" }; }
+function taskOptions(request) { return { json: true, delegation: request.delegation, background: Boolean(request.background), write: false, resume: request.resumeSessionId ?? request.resume ?? null, continue: Boolean(request.continueSession), model: request.model ?? null, effort: request.effort ?? null, "task-profile": request.taskProfile ?? null, "max-turns": request.maxTurns ?? null, "finalize-at-turn": request.finalizeAtTurn ?? null, "max-budget-usd": request.maxBudgetUsd ?? null, "timeout-ms": request.timeoutMs ?? null, backgroundTimeoutMs: request.backgroundTimeoutMs, purpose: request.purpose ?? "user" }; }
 function taskExecutionGuidance(options) { return options.taskExecutionLeaseEnabled ? "Task Execution Lease is active. Before the completion reserve, call task_checkpoint with completed work, remaining work, verification, and uncertainty. Stop expanding scope at the reserve boundary. Call task_complete only when every required outcome and verification step is complete. Never claim completion without that receipt." : "Task Execution Lease is disabled. Complete and verify the task within the configured turn, cost, and wall-clock limits."; }
-function reviewOptions(request) { return { json: true, background: Boolean(request.background), model: request.model ?? null, effort: request.effort ?? null, base: request.base ?? null, "review-profile": request.reviewProfile ?? null, "max-turns": request.maxTurns ?? null, "finalize-at-turn": request.finalizeAtTurn ?? null, "max-budget-usd": request.maxBudgetUsd ?? null, "timeout-ms": request.timeoutMs ?? null, purpose: "user" }; }
+function reviewOptions(request) { return { json: true, delegation: request.delegation, background: Boolean(request.background), model: request.model ?? null, effort: request.effort ?? null, base: request.base ?? null, "review-profile": request.reviewProfile ?? null, "max-turns": request.maxTurns ?? null, "finalize-at-turn": request.finalizeAtTurn ?? null, "max-budget-usd": request.maxBudgetUsd ?? null, "timeout-ms": request.timeoutMs ?? null, purpose: "user" }; }
 function reviewBudgetGuidance(options) { return options.evidenceLeaseEnabled ? `Review profile: ${options["review-profile"]}. Evidence Lease: ${options.evidenceUnits} units. Maximum turns: ${options["max-turns"]}. Maximum budget: $${options["max-budget-usd"]}. The evidence server is authoritative: when it reports phase=finalizing, request no more evidence and produce the structured final review. The turn and cost limits are final circuit breakers; never resume, retry, switch models, or expand a budget automatically.` : `Review profile: ${options["review-profile"]}. Maximum turns: ${options["max-turns"]}. Maximum budget: $${options["max-budget-usd"]}. Beginning with turn ${options["finalize-at-turn"]}, stop expanding the investigation. Use remaining turns to verify findings, enumerate examined and skipped files, state uncertainty and budget exhaustion, and recommend only a focused deeper follow-up when warranted.`; }
 function reviewCollectionGuidance(context, options) { if (options.evidenceLeaseEnabled) return "Use only review_diff, review_file, and review_context for repository evidence. These tools are read-only and server-bounded. Do not assume any repository content that the evidence tools did not return."; return context.inline ? "Inspect the supplied diff. Use repository tools only for focused caller or invariant tracing." : `Use the bounded read-only adapter for patch content: node ${JSON.stringify(REVIEW_DIFF_ADAPTER)} --base ${JSON.stringify(context.adapterBase)} --file <repo-relative-path> [--file <path> ...] --max-bytes 65536. Use at most five files per call. The process already runs at the repository root. Run exactly one command per Bash tool call; do not use git -C, pipes, redirects, command separators, echo, tail, or shell composition. Use Read, Grep, or Glob for focused follow-up.`; }
 function reviewInput(context, options) { return options.evidenceLeaseEnabled ? "Repository evidence is available exclusively through the bounded review MCP tools." : `Repository: ${context.root}\n${context.diff}`; }

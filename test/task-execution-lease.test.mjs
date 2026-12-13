@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, cp, mkdtemp, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -249,14 +249,58 @@ test("timing out a leased task removes controller state and does not make it res
   await assert.rejects(() => stat(persisted.taskControlRoot), error => error.code === "ENOENT");
 });
 
+test("legacy continuation stops before dispatch when a job record cannot be verified", async () => {
+  const fx = await fixture();
+  const directory = join(fx.stateRoot, "0123456789abcdef");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "private-job-name.json"), "{broken");
+  for (const selector of [{ resume_session_id: "protected-session" }, { continue_session: true }]) {
+    const response = await callMcpRaw(fx.env, "claude_task_readonly", {
+      workspace_root: fx.workspace, task: "Continue", background: true, ...selector,
+    });
+    assert.equal(response.result.structuredContent.error_kind, "delegation_unverified");
+    assert(!JSON.stringify(response).includes("private-job-name"));
+  }
+  await assert.rejects(readFile(fx.invocations), error => error.code === "ENOENT");
+});
+
+test("a retained delegated parent protects implicit continuation after its child expires", async () => {
+  const fx = await fixture();
+  const cwd = await realpath(fx.workspace);
+  const directory = join(fx.stateRoot, createHash("sha256").update(cwd).digest("hex").slice(0, 16));
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "parent.json"), JSON.stringify({
+    id: "parent", cwd, profile: "task", status: "resumed", phase: "resumed", resumedByJobId: "expired-child",
+    sessionId: "protected-session", write: false, taskExecutionLeaseEnabled: true, disclosure: { delegation_sha256: "a".repeat(64) },
+  }));
+  const response = await callMcpRaw(fx.env, "claude_task_readonly", {
+    workspace_root: fx.workspace, task: "Continue last", continue_session: true, background: true,
+  });
+  assert.equal(response.result.structuredContent.error_kind, "delegation_mismatch");
+});
+
 test("readonly task resumes one checkpoint explicitly and completes the linked cost chain", async () => {
   const fx = await fixture();
-  const started = await callMcp(fx.env, "claude_task_readonly", { workspace_root: fx.workspace, task: "Inspect and verify auth", background: true, max_turns: 4, finalize_at_turn: 3 });
+  const delegation = { scope: "auth", constraints: "Preserve all settings", objective: "Inspect", acceptance: "Show evidence" };
+  const started = await callMcp(fx.env, "claude_task_readonly", { workspace_root: fx.workspace, task: "Inspect and verify auth", delegation, background: true, max_turns: 4, finalize_at_turn: 3 });
   const checkpointed = await terminalStatus(fx, started.id);
   assert.equal(checkpointed.status, "checkpointed");
   assert.equal((await readFile(fx.invocations, "utf8")).trim().split("\n").length, 1);
 
-  const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true });
+  assert.match(checkpointed.disclosure.delegation_sha256, /^[a-f0-9]{64}$/);
+  for (const legacy of [{ resume_session_id: checkpointed.session_id }, { continue_session: true }]) {
+    const bypass = await callMcpRaw(fx.env, "claude_task_readonly", {
+      workspace_root: fx.workspace, task: "Continue without the brief", background: true, ...legacy,
+    });
+    assert.equal(bypass.result.structuredContent.error_kind, "delegation_mismatch");
+  }
+  assert.equal(checkpointed.resume_hint, null);
+  assert(!JSON.stringify(checkpointed).includes(delegation.constraints));
+  for (const changed of [undefined, { ...delegation, constraints: "Change settings" }]) {
+    const blocked = await callMcpRaw(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, delegation: changed });
+    assert.equal(blocked.result.structuredContent.error_kind, "delegation_mismatch");
+  }
+  const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true, delegation: Object.fromEntries(Object.entries(delegation).reverse()) });
   const duplicate = await callMcpRaw(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true });
   assert.equal(duplicate.result.isError, true);
   assert.equal(duplicate.result.structuredContent.error_kind, "task_checkpoint_not_resumable");
@@ -270,6 +314,12 @@ test("readonly task resumes one checkpoint explicitly and completes the linked c
   const invocations = (await readFile(fx.invocations, "utf8")).trim().split("\n").map(JSON.parse);
   assert.equal(invocations.length, 2);
   assert.equal(invocations[1].parentStatusAtInvocation, "resuming");
+  assert.equal(completed.disclosure.delegation_sha256, checkpointed.disclosure.delegation_sha256);
+  for (const invocation of invocations) assert(invocation.prompt.includes(delegation.constraints));
+  for (const invocation of invocations) assert(!invocation.args.includes("--no-session-persistence"));
+  const implicit = await callMcpRaw(fx.env, "claude_task_readonly", { workspace_root: fx.workspace, task: "continue last", continue_session: true });
+  assert.equal(implicit.result.structuredContent.error_kind, "delegation_mismatch");
+  assert.equal((await rawJob(fx, started.id)).resumedByJobId, resumed.id);
   assert.deepEqual(invocations[1].args.slice(invocations[1].args.indexOf("--resume"), invocations[1].args.indexOf("--resume") + 2), ["--resume", "readonly-checkpoint-session"]);
   const parent = await callMcp(fx.env, "claude_job_status", { workspace_root: fx.workspace, job_id: started.id });
   assert.equal(parent.resume_eligible, false);
@@ -283,11 +333,16 @@ test("readonly task resumes one checkpoint explicitly and completes the linked c
   assert.equal(relinked.resumed_by_job_id, resumed.id);
   assert.equal(relinked.status, "resumed");
   assert.equal(relinked.resume_eligible, false);
+  const unrelated = await callMcp(fx.env, "claude_task_readonly", {
+    workspace_root: fx.workspace, task: "Continue unrelated legacy work", resume_session_id: "other-session", background: true,
+  });
+  assert.equal((await terminalStatus(fx, unrelated.id)).status, "completed");
 });
 
 test("isolated write checkpoint cannot apply and resumes in the same sandbox", { skip: process.platform !== "darwin" }, async () => {
   const fx = await fixture({ verifiedWrite: true });
-  const started = await callMcp(fx.env, "claude_write_task_start", { workspace_root: fx.workspace, task: "Create and verify agent-output.txt", max_turns: 4, finalize_at_turn: 3 }, fx.serverPath);
+  const delegation = { objective: "Create output", scope: "agent-output.txt", constraints: "Keep all work in the clone", acceptance: "Verify output" };
+  const started = await callMcp(fx.env, "claude_write_task_start", { workspace_root: fx.workspace, task: "Create and verify agent-output.txt", delegation, max_turns: 4, finalize_at_turn: 3 }, fx.serverPath);
   const checkpointed = await terminalStatus(fx, started.id);
   assert.equal(checkpointed.status, "checkpointed");
   assert.equal(checkpointed.artifact_status, "checkpointed");
@@ -297,7 +352,16 @@ test("isolated write checkpoint cannot apply and resumes in the same sandbox", {
   assert.equal(applyBlocked.result.isError, true);
   assert.equal(applyBlocked.result.structuredContent.error_kind, "artifact_unavailable");
 
-  const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true }, fx.serverPath);
+  const { isolatedRoot } = await rawJob(fx, started.id);
+  for (const selector of [{ resume_session_id: checkpointed.session_id }, { continue_session: true }]) {
+    const bypass = await callMcpRaw(fx.env, "claude_task_readonly", {
+      workspace_root: isolatedRoot, task: "Continue without the brief", background: true, ...selector,
+    }, fx.serverPath);
+    assert.equal(bypass.result.structuredContent.error_kind, "delegation_mismatch");
+  }
+  const omitted = await callMcpRaw(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id }, fx.serverPath);
+  assert.equal(omitted.result.structuredContent.error_kind, "delegation_mismatch");
+  const resumed = await callMcp(fx.env, "claude_task_resume", { workspace_root: fx.workspace, job_id: started.id, background: true, delegation }, fx.serverPath);
   const completed = await terminalStatus(fx, resumed.id);
   assert.equal(completed.status, "completed");
   assert.equal(completed.artifact_status, "awaiting_apply");
@@ -306,6 +370,7 @@ test("isolated write checkpoint cannot apply and resumes in the same sandbox", {
   const invocations = (await readFile(fx.invocations, "utf8")).trim().split("\n").map(JSON.parse);
   assert.equal(invocations.length, 2);
   assert.notEqual(invocations[0].cwd, resolve(fx.workspace));
+  for (const invocation of invocations) assert(invocation.prompt.includes(delegation.constraints));
   assert.equal(invocations[1].cwd, invocations[0].cwd);
   assert.equal(invocations[1].parentStatusAtInvocation, "resuming");
   const applied = await callMcp(fx.env, "claude_write_task_apply", { workspace_root: fx.workspace, job_id: resumed.id }, fx.serverPath);
